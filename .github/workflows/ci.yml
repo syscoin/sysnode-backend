@@ -39,7 +39,7 @@ jobs:
           cache: npm
 
       - name: Checkout reviewed Sentry SDK
-        if: github.event_name == 'pull_request' && github.head_ref == 'codex/p2mr-sentry-authorities'
+        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
         uses: actions/checkout@v4
         with:
           repository: sidhujag/sysweb3
@@ -48,7 +48,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache reviewed Sentry SDK
-        if: github.event_name == 'pull_request' && github.head_ref == 'codex/p2mr-sentry-authorities'
+        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
         run: |
           npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
           npm --prefix sdk-review/packages/sysweb3-sentry run build
@@ -83,7 +83,7 @@ jobs:
           node-version-file: '.nvmrc'
           cache: npm
       - name: Checkout reviewed Sentry SDK
-        if: github.event_name == 'pull_request' && github.head_ref == 'codex/p2mr-sentry-authorities'
+        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
         uses: actions/checkout@v4
         with:
           repository: sidhujag/sysweb3
@@ -91,7 +91,7 @@ jobs:
           path: sdk-review
           persist-credentials: false
       - name: Cache reviewed Sentry SDK
-        if: github.event_name == 'pull_request' && github.head_ref == 'codex/p2mr-sentry-authorities'
+        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
         run: |
           npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
           npm --prefix sdk-review/packages/sysweb3-sentry run build
@@ -123,7 +123,7 @@ jobs:
           cache: npm
 
       - name: Checkout reviewed Sentry SDK
-        if: github.event_name == 'pull_request' && github.head_ref == 'codex/p2mr-sentry-authorities'
+        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
         uses: actions/checkout@v4
         with:
           repository: sidhujag/sysweb3
@@ -132,7 +132,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache reviewed Sentry SDK
-        if: github.event_name == 'pull_request' && github.head_ref == 'codex/p2mr-sentry-authorities'
+        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
         run: |
           npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
           npm --prefix sdk-review/packages/sysweb3-sentry run build
