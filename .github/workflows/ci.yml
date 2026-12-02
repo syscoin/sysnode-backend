@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sidhujag/sysweb3
-          ref: c9217c33412071d02ffe4795dd147cc19e985b58
+          ref: bce029a5a45e83a6d729f21b410ced4d89fdc524
           path: sdk-review
           persist-credentials: false
 
@@ -87,7 +87,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sidhujag/sysweb3
-          ref: c9217c33412071d02ffe4795dd147cc19e985b58
+          ref: bce029a5a45e83a6d729f21b410ced4d89fdc524
           path: sdk-review
           persist-credentials: false
       - name: Cache reviewed Sentry SDK
@@ -127,7 +127,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sidhujag/sysweb3
-          ref: c9217c33412071d02ffe4795dd147cc19e985b58
+          ref: bce029a5a45e83a6d729f21b410ced4d89fdc524
           path: sdk-review
           persist-credentials: false
 
