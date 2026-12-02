@@ -28,6 +28,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     (await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '06'.repeat(48))).secretKey) : undefined;
   const ownerRoot = pqOwnerKey && sdk.sentryP2MRRoot(GENESIS, 'owner', pqOwnerKey.publicKey);
   const rpcCalls = [];
+  const deployment = { preparationActive };
   let nevmAddress = '';
   const record = {
     publicKey: operator.publicKey, keyVersion: 1, recordVersion: 1, profile: 1,
@@ -36,6 +37,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     height: 10, blockHash: 'ff'.repeat(32),
   };
   const node = { proTxHash: PROTX, operatorPublicKey: operator.publicKey, service: '1.2.3.4:18369',
+    payoutAddress: payment.address, operatorPayoutAddress: '',
     nevmAddress, operatorPayoutScript: '', collateralOutpoint: { txid: priorCollateral.getId(), vout: 0 },
     ...(era === 'pq-v4' ? { globalKeyVersion: 1, pqRecord: { version: 1, profile: 1, keyVersion: 1, publicKey: operator.publicKey, childKeyCommitmentHex: record.childKeyCommitment, activatedHeight: 1 } } : {}),
   };
@@ -43,10 +45,11 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     rpcCalls.push({ method, args });
     if (method === 'getblockchaininfo') return { chain: 'test' };
     if (method === 'getblockhash') return GENESIS;
-    if (method === 'protx_capabilities') return { version: 1, genesisHash: GENESIS, network: 'test', era, height: 10, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', preparationActive };
+    if (method === 'protx_capabilities') return { version: 1, genesisHash: GENESIS, network: 'test', era, height: 10, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', ...deployment };
     if (method === 'protx_info') return { proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0, state: { pubKeyOperator: operator.publicKey, ownerAddress: pqOwner ? sdk.sentryP2MRAddress(ownerRoot, network.bech32) : ownerPayment.address,
       ...(pqOwner ? { ownerKeyType: 'slh-dsa', pqOwnerCommitment: ownerRoot, pqOwnerKeyVersion: 1, pqOwnerKeyActivationHeight: 5, pqOwnerDerivationNonce: '00'.repeat(32) } : {}),
-      votingAddress: payment.address, payoutAddress: payment.address, PoSeBanHeight: banned ? 10 : -1, confirmedHash: '45'.repeat(32), service: node.service, nevmAddress } };
+      votingAddress: payment.address, payoutAddress: node.payoutAddress, operatorPayoutAddress: node.operatorPayoutAddress,
+      PoSeBanHeight: banned ? 10 : -1, confirmedHash: '45'.repeat(32), service: node.service, nevmAddress } };
     if (method === 'protx_operator_key_info') { assert.deepEqual(args, [PROTX, true]); return enrolled ? record : { hasGlobalKey: false, active: false, revokedHeight: -1, genesisHash: GENESIS, height: 10, blockHash: 'ff'.repeat(32) }; }
     if (method === 'protx_list') return [{ proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0 }];
     if (method === 'getrawtransaction') return args[1] === true ? { confirmations: 1 } : args[0] === collateral.getId() ? collateral.toHex()
@@ -77,8 +80,57 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     },
   };
   const adapter = createSentryAdapter({ rpcCall, network: 'testnet', genesisHash: GENESIS, sdk, fundingClient });
-  return { adapter, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
+  return { adapter, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, deployment, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
 }
+
+test('a new P2MR reward address requires preparation for registration, registrar and service updates', async () => {
+  const f = await fixture();
+  const payoutAddress = sdk.sentryP2MRAddress('ab'.repeat(32), network.bech32);
+  const base = { network: 'testnet', xpub: 'vpub12345678901234567890', changeAddress: f.payment.address };
+  const requests = [
+    { ...base, operation: 'register', collateralOutpoint: { txid: f.collateral.getId(), vout: 0 },
+      changes: { service: f.node.service, ownerAddress: f.ownerPayment.address, votingAddress: f.ownerPayment.address,
+        operatorPublicKey: f.operator.publicKey, payoutAddress, operatorRewardBasisPoints: 0 } },
+    { ...base, operation: 'updateRegistrar', proTxHash: PROTX, changes: { payoutAddress } },
+    { ...base, operation: 'updateService', proTxHash: PROTX, changes: { operatorPayoutAddress: payoutAddress } },
+  ];
+  for (const request of requests) await assert.rejects(f.adapter.prepare(request), /p2mr_payout_inactive/);
+  f.node.payoutAddress = f.node.operatorPayoutAddress = payoutAddress;
+  await f.adapter.prepare(requests[1]);
+  const preserved = await f.adapter.prepare({ ...requests[2], changes: { service: '1.2.3.5:18369' } });
+  assert.equal(preserved.review.changes.operatorPayoutScript.next, '5220' + 'ab'.repeat(32));
+  f.node.payoutAddress = f.payment.address;
+  f.node.operatorPayoutAddress = '';
+  f.deployment.preparationActive = true;
+  for (const request of requests) await f.adapter.prepare(request);
+  const pq = await fixture('pq-v4');
+  await assert.rejects(pq.adapter.prepare(requests[2]), /p2mr_payout_inactive/);
+  pq.deployment.preparationActive = true;
+  await pq.adapter.prepare(requests[2]);
+});
+
+test('a preparation rollback rechecks the embedded payee during authorization, submission and retry', async () => {
+  const f = await fixture('legacy-v3', { preparationActive: true });
+  const payoutAddress = sdk.sentryP2MRAddress('ab'.repeat(32), network.bech32);
+  const collateralOutpoint = { txid: f.collateral.getId(), vout: 0 };
+  const prepared = await f.adapter.prepare({ operation: 'register', network: 'testnet', collateralOutpoint,
+    changes: { service: f.node.service, ownerAddress: f.ownerPayment.address, votingAddress: f.ownerPayment.address,
+      operatorPublicKey: f.operator.publicKey, payoutAddress, operatorRewardBasisPoints: 0 },
+    xpub: 'vpub12345678901234567890', changeAddress: f.payment.address });
+  const context = { ...await f.adapter.context('testnet', undefined, collateralOutpoint),
+    previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
+  const collateralKey = await sdk.importSentryAuthorityKey('collateral', 'secp256k1', '01'.repeat(32));
+  const authorization = await sdk.signSentryManagementOperation(prepared.request, context, collateralKey);
+  const row = { network: 'testnet', protx_hash: collateralOutpoint.txid, prepared };
+  const authorized = await f.adapter.authorize(row, authorization);
+  const psbt = bitcoinjs.Psbt.fromBase64(authorized.psbt.psbt, { network });
+  psbt.signAllInputs(f.payer); psbt.finalizeAllInputs();
+  const submitted = await f.adapter.validateSigned(row, psbt.toBase64());
+  f.deployment.preparationActive = false;
+  await assert.rejects(f.adapter.authorize(row, authorization), /p2mr_payout_inactive/);
+  await assert.rejects(f.adapter.validateSigned(row, psbt.toBase64()), /p2mr_payout_inactive/);
+  await assert.rejects(f.adapter.validateStored({ ...row, signed_hex: submitted.transactionHex, txid: submitted.txid }), /p2mr_payout_inactive/);
+});
 
 for (const era of ['legacy-v3', 'pq-v4']) test(`${era}: prepare -> operator authorization -> fee signing -> exact-byte submission and readback`, async () => {
   const f = await fixture(era);
