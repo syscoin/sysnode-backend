@@ -263,11 +263,14 @@ try {
   const pqVotingAddress = sdk.sentryP2MRAddress(sdk.sentryP2MRRoot(genesisHash, 'voting', '43'.repeat(32)), network.bech32);
   const rollover = await lifecycleManagement.prepare(1, { ...managementBody, proTxHash, operation: 'updateRegistrar',
     changes: { collateralAddress: cold.address, collateralKeyCommitment: cold.key_commitment, ownerAddress: sdk.sentryP2MRAddress(pqRoot, network.bech32), votingAddress: pqVotingAddress } });
-  const reviewContext = async (prepared, collateral) => ({
-    ...await adapter.context('regtest', proTxHash, collateral),
-    previousTransactions: await Promise.all([...new Set(sdk.decodeSentryTransaction(prepared.request.transactionHex).inputs.map((i) => i.txid))].map((id) => rpc('getrawtransaction', [id, false]))),
-    maxFeeSatoshis: '1000000',
-  });
+  const reviewContext = async (prepared, collateral) => {
+    const current = await adapter.context('regtest', proTxHash, collateral);
+    return { ...current,
+      registeredCollateralTransactionHex: await rpc('getrawtransaction', [current.node.collateralOutpoint.txid, false]),
+      previousTransactions: await Promise.all([...new Set(sdk.decodeSentryTransaction(prepared.request.transactionHex).inputs.map((i) => i.txid))].map((id) => rpc('getrawtransaction', [id, false]))),
+      maxFeeSatoshis: '1000000',
+    };
+  };
   const confirm = async (row, approved) => {
     const psbt = await lifecycleManagement.authorize(1, row.id, { authorization: approved });
     const signed = await rpc('walletprocesspsbt', [psbt.psbt.psbt]);

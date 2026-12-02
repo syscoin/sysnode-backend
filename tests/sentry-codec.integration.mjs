@@ -11,7 +11,7 @@ const ECPair = require('ecpair').ECPairFactory(require('@bitcoinerlab/secp256k1'
 const GENESIS = '12'.repeat(32);
 const PROTX = '23'.repeat(32);
 
-async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n } = {}) {
+async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n, collateralPublicKey } = {}) {
   const operator = era === 'legacy-v3'
     ? await sdk.importSentryOperatorKey('bls-basic', '00'.repeat(31) + '01')
     : await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '03'.repeat(48));
@@ -24,6 +24,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
   previous.addOutput(payment.output, feeFunds);
   const collateral = bitcoinjs.Transaction.fromHex(previous.toHex()); collateral.locktime = 1;
   const priorCollateral = bitcoinjs.Transaction.fromHex(collateral.toHex()); priorCollateral.locktime = 2;
+  if (collateralPublicKey) priorCollateral.outs[0].script = Buffer.from('5220' + sdk.sentryP2MRRoot(GENESIS, 'collateral', collateralPublicKey), 'hex');
   const pqOwnerKey = pqOwner ? await sdk.importSentryAuthorityKey('owner', 'slh-dsa-shake-128s',
     (await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '06'.repeat(48))).secretKey) : undefined;
   const ownerRoot = pqOwnerKey && sdk.sentryP2MRRoot(GENESIS, 'owner', pqOwnerKey.publicKey);
@@ -55,7 +56,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     if (method === 'protx_list') return [{ proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0 }];
     if (method === 'getrawtransaction') return args[1] === true ? { confirmations: 1 } : args[0] === collateral.getId() ? collateral.toHex()
       : args[0] === priorCollateral.getId() ? priorCollateral.toHex() : previous.toHex();
-    if (method === 'gettxout') return { confirmations: 10, scriptPubKey: { hex: Buffer.from(payment.output).toString('hex') } };
+    if (method === 'gettxout') return { confirmations: 10, scriptPubKey: { hex: Buffer.from(args[0] === priorCollateral.getId() ? priorCollateral.outs[0].script : payment.output).toString('hex') } };
     if (method === 'testmempoolaccept') return [{ allowed: true }];
     if (method === 'sendrawtransaction') return bitcoinjs.Transaction.fromHex(args[0]).getId();
     throw new Error(`unexpected ${method}`);
@@ -95,7 +96,7 @@ test('a new P2MR reward address requires preparation for registration, registrar
     { ...base, operation: 'updateRegistrar', proTxHash: PROTX, changes: { payoutAddress } },
     { ...base, operation: 'updateService', proTxHash: PROTX, changes: { operatorPayoutAddress: payoutAddress } },
   ];
-  for (const request of requests) await assert.rejects(f.adapter.prepare(request), /p2mr_payout_inactive/);
+  for (const request of requests) await assert.rejects(f.adapter.prepare(request), { code: 'P2MR_PAYOUT_INACTIVE' });
   f.node.payoutAddress = f.node.operatorPayoutAddress = payoutAddress;
   await f.adapter.prepare(requests[1]);
   const preserved = await f.adapter.prepare({ ...requests[2], changes: { service: '1.2.3.5:18369' } });
@@ -105,19 +106,22 @@ test('a new P2MR reward address requires preparation for registration, registrar
   f.deployment.preparationActive = true;
   for (const request of requests) await f.adapter.prepare(request);
   const pq = await fixture('pq-v4');
-  await assert.rejects(pq.adapter.prepare(requests[2]), /p2mr_payout_inactive/);
+  await assert.rejects(pq.adapter.prepare(requests[2]), { code: 'P2MR_PAYOUT_INACTIVE' });
   pq.deployment.preparationActive = true;
   await pq.adapter.prepare(requests[2]);
 });
 
-test('a preparation rollback rechecks the embedded payee during authorization, submission and retry', async () => {
+for (const use of ['payout', 'funding']) test(`a preparation rollback rechecks P2MR ${use} during authorization, submission and retry`, async () => {
   const f = await fixture('legacy-v3', { preparationActive: true });
-  const payoutAddress = sdk.sentryP2MRAddress('ab'.repeat(32), network.bech32);
+  const p2mrAddress = sdk.sentryP2MRAddress('ab'.repeat(32), network.bech32);
+  const payoutAddress = use === 'payout' ? p2mrAddress : f.payment.address;
+  const changeAddress = use === 'funding' ? p2mrAddress : f.payment.address;
+  const code = use === 'payout' ? 'P2MR_PAYOUT_INACTIVE' : 'P2MR_FUNDING_INACTIVE';
   const collateralOutpoint = { txid: f.collateral.getId(), vout: 0 };
   const prepared = await f.adapter.prepare({ operation: 'register', network: 'testnet', collateralOutpoint,
     changes: { service: f.node.service, ownerAddress: f.ownerPayment.address, votingAddress: f.ownerPayment.address,
       operatorPublicKey: f.operator.publicKey, payoutAddress, operatorRewardBasisPoints: 0 },
-    xpub: 'vpub12345678901234567890', changeAddress: f.payment.address });
+    xpub: 'vpub12345678901234567890', changeAddress });
   const context = { ...await f.adapter.context('testnet', undefined, collateralOutpoint),
     previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
   const collateralKey = await sdk.importSentryAuthorityKey('collateral', 'secp256k1', '01'.repeat(32));
@@ -128,9 +132,9 @@ test('a preparation rollback rechecks the embedded payee during authorization, s
   psbt.signAllInputs(f.payer); psbt.finalizeAllInputs();
   const submitted = await f.adapter.validateSigned(row, psbt.toBase64());
   f.deployment.preparationActive = false;
-  await assert.rejects(f.adapter.authorize(row, authorization), /p2mr_payout_inactive/);
-  await assert.rejects(f.adapter.validateSigned(row, psbt.toBase64()), /p2mr_payout_inactive/);
-  await assert.rejects(f.adapter.validateStored({ ...row, signed_hex: submitted.transactionHex, txid: submitted.txid }), /p2mr_payout_inactive/);
+  await assert.rejects(f.adapter.authorize(row, authorization), { code });
+  await assert.rejects(f.adapter.validateSigned(row, psbt.toBase64()), { code });
+  await assert.rejects(f.adapter.validateStored({ ...row, signed_hex: submitted.transactionHex, txid: submitted.txid }), { code });
 });
 
 for (const era of ['legacy-v3', 'pq-v4']) test(`${era}: prepare -> operator authorization -> fee signing -> exact-byte submission and readback`, async () => {
@@ -168,6 +172,19 @@ test('context keeps active PQ owners without requiring a removed legacy owner ad
   assert.deepEqual(context.node.pqOwnerRecord, { commitment: f.ownerRoot, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) });
 });
 
+test('the public collateral lookup returns only the registered transaction with witness stripped', async () => {
+  const f = await fixture();
+  for (let i = 0; i < 256; ++i) f.priorCollateral.addOutput(f.payment.output, 1000n);
+  const stripped = f.priorCollateral.toHex();
+  f.node.collateralOutpoint.txid = f.priorCollateral.getId();
+  f.priorCollateral.setWitness(0, [Buffer.alloc(1024, 1)]);
+  assert.equal((await f.adapter.collateralTransaction('testnet', PROTX)).hex, stripped);
+  assert.deepEqual(f.rpcCalls.filter(({ method }) => method === 'getrawtransaction').map(({ args }) => args), [[f.node.collateralOutpoint.txid, false]]);
+  await assert.rejects(f.adapter.collateralTransaction('testnet', f.previous.getId()), { code: 'node_not_found' });
+  await assert.rejects(f.adapter.collateralTransaction('mainnet', PROTX), { code: 'network_unavailable' });
+  assert.equal(f.rpcCalls.filter(({ method }) => method === 'getrawtransaction').length, 1);
+});
+
 test('after activation the existing ECDSA owner can enroll the first P2MR owner and must preserve payout', async () => {
   const f = await fixture('pq-v4', { pqOwner: false });
   const base = { network: 'testnet', proTxHash: PROTX, xpub: 'vpub12345678901234567890', changeAddress: f.payment.address };
@@ -178,13 +195,14 @@ test('after activation the existing ECDSA owner can enroll the first P2MR owner 
   await assert.rejects(f.adapter.prepare({ ...base, operation: 'updateRegistrar',
     changes: { ownerAddress, payoutAddress: f.ownerPayment.address } }), { code: 'INVALID_OWNER_ENROLLMENT' });
   const prepared = await f.adapter.prepare({ ...base, operation: 'updateRegistrar', changes: { ownerAddress } });
-  const context = { ...await f.adapter.context('testnet', PROTX), previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
+  const context = { ...await f.adapter.context('testnet', PROTX), registeredCollateralTransactionHex: f.priorCollateral.toHex(),
+    previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
   const signed = await sdk.signSentryManagementOperation(prepared.request, context, f.owner);
   await f.adapter.authorize({ network: 'testnet', protx_hash: PROTX, prepared }, signed);
 });
 
 test('funded P2MR registration builds a signable fee PSBT with exactly the selected collateral', async () => {
-  const f = await fixture('pq-v4', { feeFunds: 2100000n });
+  const f = await fixture('pq-v4', { preparationActive: true, feeFunds: 2100000n });
   const roleAddress = (role, key) => sdk.sentryP2MRAddress(sdk.sentryP2MRRoot(GENESIS, role, key), network.bech32);
   const collateralAddress = roleAddress('collateral', '37'.repeat(32));
   const prepared = await f.adapter.prepare({ network: 'testnet', operation: 'register', changes: {
@@ -202,7 +220,7 @@ test('funded P2MR registration builds a signable fee PSBT with exactly the selec
 });
 
 test('collateral rollover enforces old P2WPKH input, public target, equal principal, and wallet-bound owner opening', async () => {
-  const f = await fixture('pq-v4', { pqOwner: true });
+  const f = await fixture('pq-v4', { preparationActive: true, pqOwner: true });
   const commitment = '1345' + '32'.repeat(30);
   const root = sdk.sentryCollateralRootFromCommitment(GENESIS, Buffer.from(commitment, 'hex').reverse().toString('hex'));
   const collateralAddress = sdk.sentryP2MRAddress(root, network.bech32);
@@ -246,7 +264,8 @@ test('operator preparation requires owner and new operator proof before fee PSBT
   const prepared = await f.adapter.prepare({ operation: 'registerOperator', network: 'testnet', proTxHash: PROTX,
     changes: { operatorPublicKey: candidate.publicKey, childKeyCommitment: '01000200eb0010000100000064000000' + '66'.repeat(32) + '77'.repeat(32), keyVersion: 1 },
     xpub: 'vpub12345678901234567890', changeAddress: f.payment.address });
-  const context = { ...await f.adapter.context('testnet', PROTX), previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
+  const context = { ...await f.adapter.context('testnet', PROTX), registeredCollateralTransactionHex: f.priorCollateral.toHex(),
+    previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
   const row = { network: 'testnet', protx_hash: PROTX, prepared };
   const ownerSigned = await sdk.signSentryManagementOperation(prepared.request, context, f.owner);
   assert.equal(ownerSigned.complete, false);
@@ -255,6 +274,18 @@ test('operator preparation requires owner and new operator proof before fee PSBT
   const complete = await sdk.signSentryManagementOperation({ ...prepared.request, transactionHex: ownerSigned.transactionHex }, context, key);
   assert.equal(complete.complete, true);
   await f.adapter.authorize(row, complete);
+});
+
+test('operator preparation checks the confirmed collateral before offering the candidate for approval', async () => {
+  const candidate = await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '04'.repeat(48));
+  const f = await fixture('legacy-v3', { preparationActive: true, enrolled: false, collateralPublicKey: candidate.publicKey });
+  // The collateral can come from a historical batch larger than a Sentry update.
+  for (let i = 0; i < 256; ++i) f.priorCollateral.addOutput(f.payment.output, 1000n);
+  f.node.collateralOutpoint.txid = f.priorCollateral.getId();
+  await assert.rejects(f.adapter.prepare({ operation: 'registerOperator', network: 'testnet', proTxHash: PROTX,
+    changes: { operatorPublicKey: candidate.publicKey, childKeyCommitment: '01000200eb0010000100000064000000' + '66'.repeat(32) + '77'.repeat(32), keyVersion: 1 },
+    xpub: 'vpub12345678901234567890', changeAddress: f.payment.address }), { code: 'KEY_REUSE' });
+  assert(f.rpcCalls.some(({ method, args }) => method === 'getrawtransaction' && args[0] === f.priorCollateral.getId() && args[1] === false));
 });
 
 test('legacy registration and owner update use separate required authorities before fee signing', async () => {

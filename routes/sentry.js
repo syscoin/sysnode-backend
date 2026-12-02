@@ -1,10 +1,14 @@
 'use strict';
 const express = require('express');
-function createSentryRouter({ management, sessionMw, csrfMw, limiter, readLimiter, votingContextLimiter = (_req, _res, next) => next(), frontendUrl }) {
+function createSentryRouter({ management, sessionMw, csrfMw, limiter, readLimiter, heavyReadLimiter = (_req, _res, next) => next(), frontendUrl }) {
   const router = express.Router();
   const route = (fn) => async (req, res) => {
     try { res.json(await fn(req)); }
-    catch (error) { res.status(error.status || 502).json({ error: error.code || 'sentry_unavailable' }); }
+    catch (error) {
+      if (error.code === 'P2MR_PAYOUT_INACTIVE' || error.code === 'P2MR_FUNDING_INACTIVE')
+        return res.status(409).json({ error: error.code.toLowerCase() });
+      res.status(error.status || 502).json({ error: error.code || 'sentry_unavailable' });
+    }
   };
   if (readLimiter) router.use(readLimiter);
   router.get('/capabilities', route(() => management.capabilities()));
@@ -15,7 +19,8 @@ function createSentryRouter({ management, sessionMw, csrfMw, limiter, readLimite
         vout: Number(collateralVout ?? (collateralAddress ? 0 : NaN)) }
       : undefined);
   }));
-  router.get('/voting-context', votingContextLimiter, route((req) => management.votingContext(req.query)));
+  router.get('/voting-context', heavyReadLimiter, route((req) => management.votingContext(req.query)));
+  router.get('/collateral-transaction', heavyReadLimiter, route((req) => management.collateralTransaction(req.query)));
   // The public context is read-only. Every management route requires a
   // verified session. State-changing calls additionally bind the exact origin.
   router.use(sessionMw.requireAuth);

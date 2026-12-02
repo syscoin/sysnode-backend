@@ -415,7 +415,11 @@ enabling management: historical registration and transaction readback use
 treated as transaction absence and do not demote confirmed operation records.
 
 `GET /capabilities` and `GET /context` are rate-limited public chain reads for
-wallets. All node-watch and operation endpoints require a verified session;
+wallets. For a large historical collateral transaction, wallets can request
+`GET /collateral-transaction?network=<network>&proTxHash=<registered-node>`.
+Core selects the node's registered collateral outpoint. The response contains its
+verified witness-stripped transaction in `hex` and shares the governance batch read limit.
+All node-watch and operation endpoints require a verified session;
 writes also require the configured exact Origin and the existing CSRF token.
 The public API remains `/api/sentry/v1/`, including Pali's default
 `https://sysnode.info/api/sentry/v1/context`. The proxy example forwards that
