@@ -1,10 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import express from 'express';
+import request from 'supertest';
 const sdk = await import(process.env.SENTRY_SDK_TEST_MODULE || '@sidhujag/sysweb3-sentry');
 const require = createRequire(import.meta.url);
 const syscoinjs = require('syscoinjs-lib');
-const { createSentryAdapter } = require('../lib/sentryAdapter');
+const { createSentryAdapter, createConfiguredSentryAdapter } = require('../lib/sentryAdapter');
+const { createSentryManagement } = require('../lib/sentryManagement');
+const { createSentryRouter } = require('../routes/sentry');
 const bitcoinjs = syscoinjs.utils.bitcoinjs;
 const network = syscoinjs.utils.syscoinNetworks.testnet;
 const ECPair = require('ecpair').ECPairFactory(require('@bitcoinerlab/secp256k1'));
@@ -82,8 +86,20 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     },
   };
   const adapter = createSentryAdapter({ rpcCall, network: 'testnet', genesisHash: GENESIS, sdk, fundingClient });
-  return { adapter, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, deployment, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
+  return { adapter, rpcCall, fundingClient, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, deployment, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
 }
+
+test('collateral capabilities follow the preparation flag reported by Core', async () => {
+  for (const era of ['legacy-v3', 'pq-v4']) {
+    const f = await fixture(era);
+    for (const preparationActive of [false, true]) {
+      f.deployment.preparationActive = preparationActive;
+      const caps = await f.adapter.capabilities();
+      assert.equal(caps.fundedRegistration, preparationActive && era === 'pq-v4');
+      assert.equal(caps.collateralRollover, preparationActive);
+    }
+  }
+});
 
 test('a new P2MR reward address requires preparation for registration, registrar and service updates', async () => {
   const f = await fixture();
@@ -172,16 +188,23 @@ test('context keeps active PQ owners without requiring a removed legacy owner ad
   assert.deepEqual(context.node.pqOwnerRecord, { commitment: f.ownerRoot, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) });
 });
 
-test('the public collateral lookup returns only the registered transaction with witness stripped', async () => {
+test('the configured public collateral route returns only the registered transaction with witness stripped', async () => {
   const f = await fixture();
   for (let i = 0; i < 256; ++i) f.priorCollateral.addOutput(f.payment.output, 1000n);
   const stripped = f.priorCollateral.toHex();
   f.node.collateralOutpoint.txid = f.priorCollateral.getId();
   f.priorCollateral.setWitness(0, [Buffer.alloc(1024, 1)]);
-  assert.equal((await f.adapter.collateralTransaction('testnet', PROTX)).hex, stripped);
+  const adapter = createConfiguredSentryAdapter({ rpcCall: f.rpcCall, network: 'testnet', genesisHash: GENESIS, fundingClient: f.fundingClient });
+  const app = express();
+  app.use('/api/sentry/v1', createSentryRouter({
+    management: createSentryManagement({ adapter }),
+    sessionMw: { requireAuth: (_req, res) => res.sendStatus(401) },
+  }));
+  const lookup = (network, proTxHash) => request(app).get('/api/sentry/v1/collateral-transaction').query({ network, proTxHash });
+  await lookup('testnet', PROTX).expect(200, { hex: stripped });
   assert.deepEqual(f.rpcCalls.filter(({ method }) => method === 'getrawtransaction').map(({ args }) => args), [[f.node.collateralOutpoint.txid, false]]);
-  await assert.rejects(f.adapter.collateralTransaction('testnet', f.previous.getId()), { code: 'node_not_found' });
-  await assert.rejects(f.adapter.collateralTransaction('mainnet', PROTX), { code: 'network_unavailable' });
+  await lookup('testnet', f.previous.getId()).expect(404, { error: 'node_not_found' });
+  await lookup('mainnet', PROTX).expect(409, { error: 'network_unavailable' });
   assert.equal(f.rpcCalls.filter(({ method }) => method === 'getrawtransaction').length, 1);
 });
 
