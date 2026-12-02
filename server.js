@@ -1,6 +1,6 @@
 const express = require('express');
 const cors = require('cors');
-const bodyParser = require('body-parser');
+const { parseNonSentryJson } = require('./lib/sentryBodyLimits');
 const cookieParser = require('cookie-parser');
 const helmet = require('helmet');
 
@@ -98,7 +98,7 @@ app.set(
 // Security headers apply everywhere. helmet defaults are safe for JSON APIs.
 app.use(helmet());
 app.use(PRIVACY_PREFIXES, createPrivacyRouter({ index: privacyIndex, relayers: privacyRelayers }));
-app.use(bodyParser.json({ limit: '256kb' }));
+app.use(parseNonSentryJson);
 app.use(cookieParser());
 
 // -----------------------------------------------------------------------------

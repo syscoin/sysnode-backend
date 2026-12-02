@@ -1,4 +1,5 @@
 'use strict';
+const { defaultJson, AUTHORIZATION_JSON_BYTES } = require('../lib/sentryBodyLimits');
 const express = require('express');
 function createSentryRouter({ management, sessionMw, csrfMw, limiter, readLimiter, heavyReadLimiter = (_req, _res, next) => next(), frontendUrl }) {
   const router = express.Router();
@@ -31,15 +32,18 @@ function createSentryRouter({ management, sessionMw, csrfMw, limiter, readLimite
   });
   if (limiter) router.use(limiter);
   router.get('/nodes', route((req) => management.watches(req.user.id)));
-  router.post('/nodes', route((req) => management.watch(req.user.id, req.body)));
+  router.post('/nodes', defaultJson, route((req) => management.watch(req.user.id, req.body)));
   router.delete('/nodes/:network/:proTxHash', route((req) => {
     management.unwatch(req.user.id, req.params.network, req.params.proTxHash); return { ok: true };
   }));
   router.get('/operations', route((req) => management.operations(req.user.id)));
-  router.post('/operations', route((req) => management.prepare(req.user.id, req.body)));
-  router.post('/operations/:id/authorize', route((req) => management.authorize(req.user.id, req.params.id, req.body)));
-  router.post('/operations/:id/submit', route((req) => management.submit(req.user.id, req.params.id, req.body)));
-  router.post('/operations/:id/retry', route((req) => management.retry(req.user.id, req.params.id, req.body)));
+  router.post('/operations', defaultJson, route((req) => management.prepare(req.user.id, req.body)));
+  router.post('/operations/:id/authorize', express.json({ limit: AUTHORIZATION_JSON_BYTES }), route((req) => management.authorize(req.user.id, req.params.id, req.body)));
+  router.post('/operations/:id/submit', (req, res, next) => {
+    try { return express.json({ limit: management.signedBodyLimit(req.user.id, req.params.id) })(req, res, next); }
+    catch (error) { return res.status(error.status || 502).json({ error: error.code || 'sentry_unavailable' }); }
+  }, route((req) => management.submit(req.user.id, req.params.id, req.body)));
+  router.post('/operations/:id/retry', defaultJson, route((req) => management.retry(req.user.id, req.params.id, req.body)));
   router.get('/operations/:id', route((req) => management.reconcile(req.user.id, req.params.id)));
   return router;
 }
