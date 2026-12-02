@@ -8,8 +8,13 @@ function createSentryRouter({ management, sessionMw, csrfMw, limiter, readLimite
   };
   if (readLimiter) router.use(readLimiter);
   router.get('/capabilities', route(() => management.capabilities()));
-  router.get('/context', route((req) => management.context(req.query.network, req.query.proTxHash,
-    req.query.collateralTxid ? { txid: req.query.collateralTxid, vout: Number(req.query.collateralVout) } : undefined)));
+  router.get('/context', route((req) => {
+    const { network, proTxHash, collateralTxid, collateralAddress, collateralVout } = req.query;
+    return management.context(network, proTxHash, collateralTxid || collateralAddress
+      ? { ...(collateralTxid ? { txid: collateralTxid } : {}), ...(collateralAddress ? { address: collateralAddress } : {}),
+        vout: Number(collateralVout ?? (collateralAddress ? 0 : NaN)) }
+      : undefined);
+  }));
   router.get('/voting-context', votingContextLimiter, route((req) => management.votingContext(req.query)));
   // The public context is read-only. Every management route requires a
   // verified session. State-changing calls additionally bind the exact origin.

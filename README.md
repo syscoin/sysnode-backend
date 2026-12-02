@@ -445,11 +445,14 @@ Core network/genesis check. Its fixed `gobject_get` call verifies a valid,
 non-deleted proposal and returns the on-chain name/URL, not a dapp-provided title.
 The optional URL is omitted unless it is an HTTP(S) address without credentials;
 this does not reject an otherwise valid proposal with a non-web URI.
-The response is `{ chain, now, proposalHash, proposal: { name, url? }, nodes }`;
-each node has `{ proTxHash, collateralOutpoint: { txid, vout }, votingKeyId,
-valid: true }`. `valid` means a confirmed registered identity with a voting key,
-not a claim about its hosting provider or operational status. Active PQ voting
-is not supported by this legacy ECDSA context and is explicitly rejected.
+The response includes the proposal, chain era and each confirmed sentry's
+collateral outpoint and registered voting identity. Before activation the
+identity is the ECDSA key ID. After activation it is the raw P2MR voting root,
+with its key version and activation height. PQ responses include
+`signingBlock: { height, hash }`, selected six blocks behind the tip. A wallet
+can pin that block on a second read by supplying both `signingHeight` and
+`signingBlockHash`. Core must still report that block as an active ancestor
+for which the current voter registration is eligible.
 The request has a 10-second total deadline, at most four concurrent node reads,
 and a 64-KiB limit per Core response. It has a separate 12-request-per-minute IP
 limit shared across both proxy prefixes, in addition to the normal read limit.
@@ -495,15 +498,28 @@ original transaction first, then revalidates and republishes only the stored
 signed bytes if needed. A per-operation cooldown and atomic claim bound retries;
 no new signature, new transaction ID, replacement transaction or fee bump occurs.
 
+At PQ activation, registration accepts P2MR owner and voting addresses. A
+wallet can fund a new collateral output by supplying `changes.collateralAddress`
+instead of `collateralOutpoint`. This form goes directly to fee-input signing
+after the wallet confirms the selected collateral script and amount. To migrate
+registered P2WPKH collateral, pass `changes.collateralAddress` and
+`changes.collateralKeyCommitment` (Core RPC hex order) on an `updateRegistrar`.
+The selected wallet must control the old collateral input and fund the fee
+separately. The replacement retains the full collateral amount. An enrolled
+owner's wallet fills its current opening locally and authorizes the successor
+owner root. Preparation exposes only the registered root and requested changes.
+
 Run `npm test -- --runInBand` and `npm run test:sentry-codec`. Codec integration
 uses real legacy/PQ signatures and fee signatures with synthetic RPC fixtures;
 it does not submit transactions to a public network.
 
-For the actual legacy consensus smoke test, set `SENTRY_CORE_BIN` to a directory
+For the legacy and PQ preparation consensus smoke test, set `SENTRY_CORE_BIN` to a directory
 containing the metadata-enabled `syscoind` and `syscoin-cli`, then run
 `npm run test:sentry-core`. It creates a fresh disconnected regtest and synthetic
 wallet, registers a node, signs NEVM add/update/remove requests with the shared
-SDK, and requires Core mempool acceptance plus mined registration readback.
+SDK, then activates PQ preparation. It rolls the existing collateral into a
+cold P2MR address, checks the original seniority, and confirms a subsequent
+owner transfer signed by the enrolled P2MR owner.
 The test stops its Core process and prints its isolated temporary data directory
 for inspection. It never uses a configured service RPC or an existing wallet.
 

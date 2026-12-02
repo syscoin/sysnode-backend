@@ -173,7 +173,7 @@ function createGovRouter({
   //   entries: [{
   //     collateralHash:  64-hex,
   //     collateralIndex: uint,
-  //     voteSig:         base64(65 bytes)     // client-signed
+  //     voteSig:         base64 ECDSA signature or PQ funding envelope
   //   }, ...]
   // }
   //
