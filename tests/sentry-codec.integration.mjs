@@ -11,7 +11,7 @@ const ECPair = require('ecpair').ECPairFactory(require('@bitcoinerlab/secp256k1'
 const GENESIS = '12'.repeat(32);
 const PROTX = '23'.repeat(32);
 
-async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = false, banned = false, feeFunds = 1000000n } = {}) {
+async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n } = {}) {
   const operator = era === 'legacy-v3'
     ? await sdk.importSentryOperatorKey('bls-basic', '00'.repeat(31) + '01')
     : await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '03'.repeat(48));
@@ -39,6 +39,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
   const node = { proTxHash: PROTX, operatorPublicKey: operator.publicKey, service: '1.2.3.4:18369',
     payoutAddress: payment.address, operatorPayoutAddress: '',
     nevmAddress, operatorPayoutScript: '', collateralOutpoint: { txid: priorCollateral.getId(), vout: 0 },
+    ...(pqOwner ? { pqOwnerRecord: { commitment: ownerRoot, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) } } : {}),
     ...(era === 'pq-v4' ? { globalKeyVersion: 1, pqRecord: { version: 1, profile: 1, keyVersion: 1, publicKey: operator.publicKey, childKeyCommitmentHex: record.childKeyCommitment, activatedHeight: 1 } } : {}),
   };
   const rpcCall = async (method, args) => {
@@ -165,6 +166,21 @@ test('context keeps active PQ owners without requiring a removed legacy owner ad
   const context = await f.adapter.context('testnet', PROTX);
   assert.equal(context.node.ownerKeyId, '00'.repeat(20));
   assert.deepEqual(context.node.pqOwnerRecord, { commitment: f.ownerRoot, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) });
+});
+
+test('after activation the existing ECDSA owner can enroll the first P2MR owner and must preserve payout', async () => {
+  const f = await fixture('pq-v4', { pqOwner: false });
+  const base = { network: 'testnet', proTxHash: PROTX, xpub: 'vpub12345678901234567890', changeAddress: f.payment.address };
+  const ownerAddress = sdk.sentryP2MRAddress('cb'.repeat(32), network.bech32);
+  for (const operation of ['updateRegistrar', 'updateService', 'registerOperator', 'rotateOperator', 'revoke']) {
+    await assert.rejects(f.adapter.prepare({ ...base, operation, changes: {} }), /owner_enrollment_required/);
+  }
+  await assert.rejects(f.adapter.prepare({ ...base, operation: 'updateRegistrar',
+    changes: { ownerAddress, payoutAddress: f.ownerPayment.address } }), { code: 'INVALID_OWNER_ENROLLMENT' });
+  const prepared = await f.adapter.prepare({ ...base, operation: 'updateRegistrar', changes: { ownerAddress } });
+  const context = { ...await f.adapter.context('testnet', PROTX), previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
+  const signed = await sdk.signSentryManagementOperation(prepared.request, context, f.owner);
+  await f.adapter.authorize({ network: 'testnet', protx_hash: PROTX, prepared }, signed);
 });
 
 test('funded P2MR registration builds a signable fee PSBT with exactly the selected collateral', async () => {
