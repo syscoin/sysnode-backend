@@ -297,6 +297,21 @@ try {
     pqOwnerOpening: pqOwner.publicKey, pqOwnerCommitment: nextRoot, pqOwnerDerivationNonce: '00'.repeat(32) });
   const transferTxid = await confirm(update, await sdk.signSentryManagementOperation(bound, nextContext, pqOwner));
   assert.equal((await rpc('protx_info', [proTxHash])).state.pqOwnerCommitment, nextRoot);
+  // Core reaccepts transactions from at most ten disconnected blocks. Orphan
+  // the confirmed transfer eleven blocks deep to leave it only in txindex.
+  const minedBlock = (await rpc('getrawtransaction', [transferTxid, true])).blockhash;
+  await rpc('generatetoaddress', [10, mining]);
+  await rpc('invalidateblock', [minedBlock]);
+  const orphan = await rpc('getrawtransaction', [transferTxid, true]);
+  assert.equal(orphan.blockhash, minedBlock);
+  assert.equal(orphan.confirmations, 0);
+  assert.equal((await rpc('getrawmempool')).includes(transferTxid), false);
+  now += 30_000;
+  assert.equal((await lifecycleManagement.retry(1, update.id, {})).status, 'submitted');
+  assert((await rpc('getrawmempool')).includes(transferTxid));
+  assert.equal(await rpc('getrawtransaction', [transferTxid, false]), repository.read(update.id, 1).signed_hex);
+  await rpc('generatetoaddress', [1, await rpc('getnewaddress')]);
+  assert.equal((await lifecycleManagement.reconcile(1, update.id)).status, 'confirmed');
   console.log(JSON.stringify({ result: 'passed', scope: 'disconnected legacy and PQ preparation regtest', proTxHash, createdProTxHash,
     rolloverTxid, transferTxid, managementLifecycle, tamperedAddressRejection, observed, datadir }, null, 2));
 } finally {

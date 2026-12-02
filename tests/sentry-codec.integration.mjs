@@ -58,7 +58,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
       PoSeBanHeight: banned ? 10 : -1, confirmedHash: '45'.repeat(32), service: node.service, nevmAddress } };
     if (method === 'protx_operator_key_info') { assert.deepEqual(args, [PROTX, true]); return enrolled ? record : { hasGlobalKey: false, active: false, revokedHeight: -1, genesisHash: GENESIS, height: 10, blockHash: 'ff'.repeat(32) }; }
     if (method === 'protx_list') return [{ proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0 }];
-    if (method === 'getrawtransaction') return args[1] === true ? { confirmations: 1 } : args[0] === collateral.getId() ? collateral.toHex()
+    if (method === 'getrawtransaction') return args[1] === true ? { txid: args[0], blockhash: 'ff'.repeat(32), confirmations: 1 } : args[0] === collateral.getId() ? collateral.toHex()
       : args[0] === priorCollateral.getId() ? priorCollateral.toHex() : previous.toHex();
     if (method === 'gettxout') return { confirmations: 10, scriptPubKey: { hex: Buffer.from(args[0] === priorCollateral.getId() ? priorCollateral.outs[0].script : payment.output).toString('hex') } };
     if (method === 'testmempoolaccept') return [{ allowed: true }];
