@@ -70,6 +70,23 @@ test('production collateral builder preserves exact OP_RETURN, non-RBF inputs an
   });
 });
 
+test('production collateral builder quotes the P2MR payment input at 2040 vbytes', async () => {
+  const address = bitcoinjs.address.toBech32(Buffer.alloc(32, 7), 2, network.bech32);
+  const fees = [];
+  for (const fundingAddress of [changeAddress, address]) {
+    await withBlockbook([rawUtxo(20_000_000_000, '6', { address: fundingAddress })], async client => {
+      const result = await buildCollateralPsbt({ opReturnHex: 'ab'.repeat(32), xpub, changeAddress, feeRate: 10, syscoinClient: client });
+      const psbt = bitcoinjs.Psbt.fromBase64(result.psbt.psbt, { network });
+      const input = psbt.data.inputs[0].witnessUtxo;
+      assert.deepEqual(Buffer.from(input.script), Buffer.from(bitcoinjs.address.toOutputScript(fundingAddress, network)));
+      const fee = input.value - psbt.txOutputs.reduce((sum, output) => sum + output.value, 0n);
+      assert.equal(fee, BigInt(result.feeSats));
+      fees.push(fee);
+    });
+  }
+  assert.equal(fees[1] - fees[0], (2040n - 68n) * 10n);
+});
+
 test('native send retains its recipient and reports the exact serialized input/output fee', async () => {
   await withBlockbook([rawUtxo(100_000_000, '2')], async client => {
     const result = await client.createTransaction({ rbf: false }, changeAddress,

@@ -24,8 +24,9 @@ const server = createServer();
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const port = server.address().port;
 await new Promise((done) => server.close(done));
-const args = ['-regtest', `-datadir=${datadir}`, `-rpcport=${port}`, '-server=1', '-listen=0', '-connect=0', '-dnsseed=0', '-discover=0', '-txindex=1', '-fallbackfee=0.0001', '-dip3params=1:1', '-dip19params=1', '-mncollateral=100'];
-const daemon = spawn(resolve(core, 'syscoind'), args, { stdio: 'ignore' });
+const args = ['-regtest', `-datadir=${datadir}`, `-rpcport=${port}`, '-server=1', '-listen=0', '-connect=0', '-dnsseed=0', '-discover=0', '-txindex=1', '-fallbackfee=0.0001', '-dip3params=1:1', '-dip19params=1', '-mncollateral=100',
+  '-sporkkey=cVpF924EspNh8KjYsfhgY96mmxvT6DgdWiTYMtMjuM74hJaU5psW'];
+let daemon = spawn(resolve(core, 'syscoind'), args, { stdio: 'ignore' });
 let wallet = false;
 let indexer;
 let database;
@@ -51,11 +52,17 @@ try {
   // addresses in this regtest; public-network addresses are not substituted.
   const address = () => rpc('getnewaddress', ['', 'legacy']);
   const mining = await address();
+  // This disconnected legacy regtest has no governance quorum to service superblocks.
+  await rpc('spork', ['SPORK_9_SUPERBLOCKS_ENABLED', 4070908800]);
   await rpc('generatetoaddress', [120, mining]);
   const capabilities = await rpc('protx_capabilities');
   assert.equal(capabilities.era, 'legacy-v3');
   assert.equal(capabilities.requiredCollateralSatoshis, '10000000000');
-  const owner = await rpc('getnewaddress');
+  const bitcoinjs = utils.bitcoinjs;
+  const network = { ...utils.syscoinNetworks.testnet, bech32: 'bcrt', pubKeyHash: 111 };
+  const keyAddress = (key) => bitcoinjs.payments.p2wpkh({ pubkey: Buffer.from(key.publicKey, 'hex'), network }).address;
+  const initialOwner = await sdk.importSentryAuthorityKey('owner', 'secp256k1', '00'.repeat(31) + '08');
+  const owner = keyAddress(initialOwner);
   const collateralAddress = await rpc('getnewaddress');
   const payout = await rpc('getnewaddress');
   const feeAddress = await address();
@@ -63,23 +70,12 @@ try {
   const operator = await sdk.importSentryOperatorKey('bls-basic', '00'.repeat(31) + '02');
   await rpc('sendtoaddress', [feeAddress, 200]);
   await rpc('generatetoaddress', [1, mining]);
-  const proTxHash = await rpc('protx_register_fund', [collateralAddress, '1.2.3.4:18369', owner, initialOperator.publicKey, owner, 0, payout, feeAddress, true, false]);
+  const proTxHash = await rpc('protx_register_fund', [collateralAddress, '1.2.3.4:18369', owner, initialOperator.publicKey, owner, 0, payout, feeAddress, true]);
   // Confirmation is evaluated from the previous block after two node-payment
   // rounds, so the registering block itself is not one of these confirmations.
   await rpc('generatetoaddress', [5, mining]);
   const info = await rpc('protx_info', [proTxHash]);
   assert(info.state.confirmedHash && !/^0+$/.test(info.state.confirmedHash), 'Registered node must be confirmed before NEVM updates');
-  // Operator rotation resets service and bans until the new operator supplies
-  // a service update. Recover that genuine Core lifecycle through the SDK.
-  await rpc('protx_update_registrar', [proTxHash, operator.publicKey, '', '', feeAddress, false]);
-  await rpc('generatetoaddress', [1, mining]);
-  const resetState = (await rpc('protx_info', [proTxHash])).state;
-  assert(resetState.PoSeBanHeight >= 0);
-  console.log(JSON.stringify({ stage: 'operator-reset', service: resetState.service, poseBanHeight: resetState.PoSeBanHeight }));
-  const bitcoinjs = utils.bitcoinjs;
-  // Core regtest deliberately uses Bitcoin regtest address prefixes; this
-  // isolated harness must not label those addresses as Tanenbaum testnet.
-  const network = { ...utils.syscoinNetworks.testnet, bech32: 'bcrt', pubKeyHash: 111 };
   // Minimal local read-only Blockbook-compatible raw-tx endpoint for the
   // library's legacy-input PSBT population. The data comes from real Core.
   indexer = createHttpServer(async (request, response) => {
@@ -96,9 +92,17 @@ try {
   const fundingClient = {
     bitcoinjs, network,
     async fetchUtxos() {
-      return (await rpc('listunspent', [1])).map((utxo) => ({ ...utxo, value: Math.round(utxo.amount * 1e8) }));
+      const outputs = (await rpc('listunspent', [1])).map((utxo) => ({ ...utxo, value: Math.round(utxo.amount * 1e8) }));
+      // Core's wallet can locally lock registered collateral. Blockbook's
+      // xpub UTXO response still includes that unspent wallet output.
+      const coin = await rpc('gettxout', [info.collateralHash, info.collateralIndex, true]);
+      if (coin && !outputs.some((o) => o.txid === info.collateralHash && o.vout === info.collateralIndex))
+        outputs.push({ txid: info.collateralHash, vout: info.collateralIndex, confirmations: coin.confirmations,
+          value: Math.round(coin.value * 1e8), address: coin.scriptPubKey.address });
+      return outputs;
     },
-    createTransaction: (...parameters) => fundingLibrary.createTransaction(...parameters),
+    createTransaction: (options, change, outputs, rate, xpub, utxos, forced) =>
+      fundingLibrary.createTransaction(options, change, outputs, rate, xpub, utxos, undefined, forced),
   };
   const genesisHash = await rpc('getblockhash', [0]);
   const adapter = createSentryAdapter({ rpcCall: rpc, network: 'regtest', genesisHash, sdk, fundingClient });
@@ -122,7 +126,6 @@ try {
   const votingKey = await sdk.importSentryAuthorityKey('voting', 'secp256k1', '00'.repeat(31) + '05');
   const registeredOperator = await sdk.importSentryAuthorityKey('operator', 'bls-basic', '00'.repeat(31) + '06');
   const rotatedOperator = await sdk.importSentryAuthorityKey('operator', 'bls-basic', '00'.repeat(31) + '07');
-  const keyAddress = (key) => bitcoinjs.payments.p2wpkh({ pubkey: Buffer.from(key.publicKey, 'hex'), network }).address;
   const externalCollateralAddress = keyAddress(collateralKey);
   const externalCollateralTxid = await rpc('sendtoaddress', [externalCollateralAddress, 100]);
   await rpc('generatetoaddress', [1, mining]);
@@ -160,6 +163,11 @@ try {
     managementLifecycle.push({ operation: body.operation, txid, proTxHash: confirmed.proTxHash });
     return txid;
   }
+  // Rotate through the SDK and reset service before exercising operator recovery.
+  await completeManagement({ operation: 'updateRegistrar', proTxHash, changes: { operatorPublicKey: operator.publicKey } }, initialOwner);
+  const resetState = (await rpc('protx_info', [proTxHash])).state;
+  assert(resetState.PoSeBanHeight >= 0);
+  console.log(JSON.stringify({ stage: 'operator-reset', service: resetState.service, poseBanHeight: resetState.PoSeBanHeight }));
   const createdProTxHash = await completeManagement({
     operation: 'register', collateralOutpoint: externalCollateral,
     changes: { service: '1.2.3.5:18369', ownerAddress: keyAddress(ownerKey), votingAddress: keyAddress(ownerKey),
@@ -198,7 +206,7 @@ try {
     const authorized = await adapter.authorize(row, authorization);
     if (!tamperedAddressRejection && update.changes.nevmAddress) {
       // Change one address byte after operator approval, then legitimately
-      // re-sign only the fee input. Core must still reject the authorization.
+      // re-sign only the fee input. The backend must reject the changed approval.
       const original = bitcoinjs.Psbt.fromBase64(authorized.psbt.psbt, { network });
       const tampered = new bitcoinjs.Psbt({ network });
       tampered.setVersion(original.version); tampered.setLocktime(original.locktime);
@@ -210,11 +218,10 @@ try {
       });
       const feeSigned = await rpc('walletprocesspsbt', [tampered.toBase64()]);
       assert.equal(feeSigned.complete, true);
-      const tamperedHex = bitcoinjs.Psbt.fromBase64(feeSigned.psbt, { network }).extractTransaction().toHex();
-      const [rejected] = await rpc('testmempoolaccept', [[tamperedHex]]);
-      assert.equal(rejected.allowed, false, 'Changing NEVM after operator approval must fail Core verification');
-      tamperedAddressRejection = rejected['reject-reason'];
-      assert.match(tamperedAddressRejection, /bad-protx-bls-sig/);
+      await assert.rejects(adapter.validateSigned(row, feeSigned.psbt), (error) => {
+        tamperedAddressRejection = error.code;
+        return error.code === 'operation_changed' || error.code === 'invalid_node_authorization';
+      });
     }
     const signed = await rpc('walletprocesspsbt', [authorized.psbt.psbt]);
     assert.equal(signed.complete, true);
@@ -237,7 +244,76 @@ try {
     if (update.changes.service) { assert.equal(state.service, update.changes.service); assert.equal(state.PoSeBanHeight, -1); }
     observed.push({ operation: update.operation, txid: verified.txid, nevmAddress: state.nevmAddress || '' });
   }
-  console.log(JSON.stringify({ result: 'passed', scope: 'disconnected synthetic legacy-v3 regtest', proTxHash, createdProTxHash, managementLifecycle, tamperedAddressRejection, manualRetry: 'same bytes and txid after simulated transport outage; known mempool retry skipped', observed, datadir }, null, 2));
+  const height = await rpc('getblockcount');
+  await rpc('stop');
+  await new Promise((done) => daemon.exitCode !== null ? done() : daemon.once('exit', done));
+  wallet = false;
+  daemon = spawn(resolve(core, 'syscoind'), [...args, '-reindex', `-pqpreparationheight=${height}`,
+    '-pqchainlockepochorigin=1440', '-pqregistrationcutoffblocks=288', '-pqrostersnapshotlag=288',
+    '-pqfuturehorizonepochs=8', '-pqfinalitypreparation=1'], { stdio: 'ignore' });
+  await exec(resolve(core, 'syscoin-cli'), ['-regtest', `-datadir=${datadir}`, `-rpcport=${port}`, '-rpcwait', '-rpcwaittimeout=60', 'getblockchaininfo']);
+  if (!(await rpc('listwallets')).includes('sentry-qa')) await rpc('loadwallet', ['sentry-qa']);
+  wallet = true;
+  while (!(await rpc('mnsync', ['status'])).IsSynced) await rpc('mnsync', ['next']);
+  assert.equal((await adapter.capabilities()).collateralRollover, true);
+  const cold = await rpc('protx_generate_collateral_key');
+  const pqKey = await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '21'.repeat(48));
+  const pqOwner = await sdk.importSentryAuthorityKey('owner', pqKey.scheme, pqKey.secretKey);
+  const pqRoot = sdk.sentryP2MRRoot(genesisHash, 'owner', pqOwner.publicKey);
+  const pqVotingAddress = sdk.sentryP2MRAddress(sdk.sentryP2MRRoot(genesisHash, 'voting', '43'.repeat(32)), network.bech32);
+  const rollover = await lifecycleManagement.prepare(1, { ...managementBody, proTxHash, operation: 'updateRegistrar',
+    changes: { collateralAddress: cold.address, collateralKeyCommitment: cold.key_commitment, ownerAddress: sdk.sentryP2MRAddress(pqRoot, network.bech32), votingAddress: pqVotingAddress } });
+  const reviewContext = async (prepared, collateral) => {
+    const current = await adapter.context('regtest', proTxHash, collateral);
+    return { ...current,
+      registeredCollateralTransactionHex: await rpc('getrawtransaction', [current.node.collateralOutpoint.txid, false]),
+      previousTransactions: await Promise.all([...new Set(sdk.decodeSentryTransaction(prepared.request.transactionHex).inputs.map((i) => i.txid))].map((id) => rpc('getrawtransaction', [id, false]))),
+      maxFeeSatoshis: '1000000',
+    };
+  };
+  const confirm = async (row, approved) => {
+    const psbt = await lifecycleManagement.authorize(1, row.id, { authorization: approved });
+    const signed = await rpc('walletprocesspsbt', [psbt.psbt.psbt]);
+    assert.equal(signed.complete, true);
+    const result = await lifecycleManagement.submit(1, row.id, { signedPsbt: signed.psbt });
+    assert.equal(result.status, 'submitted');
+    await rpc('generatetoaddress', [1, mining]);
+    assert.equal((await lifecycleManagement.reconcile(1, row.id)).status, 'confirmed');
+    return result.txid;
+  };
+  const rolloverContext = await reviewContext(rollover.prepared, { address: cold.address });
+  const approved = await sdk.signSentryManagementOperation(rollover.prepared.request, rolloverContext, initialOwner);
+  const rolloverTxid = await confirm(rollover, approved);
+  const migrated = await rpc('protx_info', [proTxHash]);
+  assert.equal(migrated.collateralHash, rolloverTxid);
+  assert.equal(migrated.state.registeredHeight, info.state.registeredHeight);
+  assert.equal(migrated.state.pqOwnerCommitment, pqRoot);
+  assert.equal(migrated.state.legacyVotingAddress, owner);
+  const nextRoot = sdk.sentryP2MRRoot(genesisHash, 'owner', '67'.repeat(32));
+  const update = await lifecycleManagement.prepare(1, { ...managementBody, proTxHash, operation: 'updateRegistrar',
+    changes: { ownerAddress: sdk.sentryP2MRAddress(nextRoot, network.bech32) } });
+  const nextContext = await reviewContext(update.prepared);
+  const bound = sdk.bindSentryOwnerDraft(update.prepared.request, nextContext, {
+    pqOwnerOpening: pqOwner.publicKey, pqOwnerCommitment: nextRoot, pqOwnerDerivationNonce: '00'.repeat(32) });
+  const transferTxid = await confirm(update, await sdk.signSentryManagementOperation(bound, nextContext, pqOwner));
+  assert.equal((await rpc('protx_info', [proTxHash])).state.pqOwnerCommitment, nextRoot);
+  // Core reaccepts transactions from at most ten disconnected blocks. Orphan
+  // the confirmed transfer eleven blocks deep to leave it only in txindex.
+  const minedBlock = (await rpc('getrawtransaction', [transferTxid, true])).blockhash;
+  await rpc('generatetoaddress', [10, mining]);
+  await rpc('invalidateblock', [minedBlock]);
+  const orphan = await rpc('getrawtransaction', [transferTxid, true]);
+  assert.equal(orphan.blockhash, minedBlock);
+  assert.equal(orphan.confirmations, 0);
+  assert.equal((await rpc('getrawmempool')).includes(transferTxid), false);
+  now += 30_000;
+  assert.equal((await lifecycleManagement.retry(1, update.id, {})).status, 'submitted');
+  assert((await rpc('getrawmempool')).includes(transferTxid));
+  assert.equal(await rpc('getrawtransaction', [transferTxid, false]), repository.read(update.id, 1).signed_hex);
+  await rpc('generatetoaddress', [1, await rpc('getnewaddress')]);
+  assert.equal((await lifecycleManagement.reconcile(1, update.id)).status, 'confirmed');
+  console.log(JSON.stringify({ result: 'passed', scope: 'disconnected legacy and PQ preparation regtest', proTxHash, createdProTxHash,
+    rolloverTxid, transferTxid, managementLifecycle, tamperedAddressRejection, observed, datadir }, null, 2));
 } finally {
   database?.close();
   if (indexer) await new Promise((done) => indexer.close(done));
