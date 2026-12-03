@@ -502,8 +502,19 @@ original transaction first, then revalidates and republishes only the stored
 signed bytes if needed. A per-operation cooldown and atomic claim bound retries;
 no new signature, new transaction ID, replacement transaction or fee bump occurs.
 
-At PQ activation, registration accepts P2MR owner and voting addresses. A
-wallet can fund a new collateral output by supplying `changes.collateralAddress`
+At PQ activation, registration accepts P2MR owner and voting addresses.
+For owner-bound collateral, send the confirmed `collateralOutpoint` and
+`changes.boundCollateral` with the descriptor's `coldKeyCommitment` and
+`bootstrapOwnerRoot`. Pali derives the live owner during approval. The
+registration keeps the funded outpoint and collateral height.
+
+To spend a chosen P2MR payment into new collateral, send `fundingOutpoint`,
+`changes.collateralAddress` and `changes.collateralKeyCommitment`. Select
+the funding P2MR account in Pali. Its address identifies the funding
+coins and receives change. Additional coins from that account cover fees.
+The new collateral starts aging in the registration block.
+
+A wallet can fund a new collateral output by supplying `changes.collateralAddress`
 instead of `collateralOutpoint`. This form goes directly to fee-input signing
 after the wallet confirms the selected collateral script and amount. To migrate
 registered P2WPKH collateral, pass `changes.collateralAddress` and

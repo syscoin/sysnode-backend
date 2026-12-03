@@ -53,6 +53,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     if (method === 'getblockhash') return GENESIS;
     if (method === 'protx_capabilities') return { version: 1, genesisHash: GENESIS, network: 'test', era, height: 10, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', ...deployment };
     if (method === 'protx_info') return { proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0, state: { pubKeyOperator: operator.publicKey, ownerAddress: pqOwner ? sdk.sentryP2MRAddress(ownerRoot, network.bech32) : ownerPayment.address,
+      registeredHeight: 1,
       ...(pqOwner ? { ownerKeyType: 'slh-dsa', pqOwnerCommitment: ownerRoot, pqOwnerKeyVersion: 1, pqOwnerKeyActivationHeight: 5, pqOwnerDerivationNonce: '00'.repeat(32) } : {}),
       votingAddress: payment.address, payoutAddress: node.payoutAddress, operatorPayoutAddress: node.operatorPayoutAddress,
       PoSeBanHeight: banned ? 10 : -1, confirmedHash: '45'.repeat(32), service: node.service, nevmAddress } };
@@ -97,6 +98,12 @@ test('collateral capabilities follow the preparation flag reported by Core', asy
       const caps = await f.adapter.capabilities();
       assert.equal(caps.fundedRegistration, preparationActive && era === 'pq-v4');
       assert.equal(caps.collateralRollover, preparationActive);
+      for (const name of ['boundCollateralRegistration', 'selectedFundingRegistration']) {
+        assert.equal(caps[name], false);
+        f.deployment[name] = true;
+        assert.equal((await f.adapter.capabilities())[name], preparationActive && era === 'pq-v4');
+        delete f.deployment[name];
+      }
     }
   }
 });
@@ -240,6 +247,108 @@ test('funded P2MR registration builds a signable fee PSBT with exactly the selec
   const validated = await f.adapter.validateSigned(row, signed.toBase64());
   assert.equal(validated.fields.collateralAddress, collateralAddress);
   assert.equal(validated.fields.collateralSatoshis, '1000000');
+});
+
+test('pre-funded bound registration approves with the bootstrap owner and signs only fee inputs', async () => {
+  const f = await fixture('pq-v4', { preparationActive: true });
+  f.deployment.boundCollateralRegistration = true;
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '53'.repeat(32));
+  const root = sdk.boundCollateralP2MRRoot(GENESIS, cold, f.ownerRoot);
+  f.collateral.outs[0].script = Buffer.from('5220' + root, 'hex');
+  // A funding transaction can carry many prior input witnesses. Registration uses its txid and output.
+  f.collateral.setWitness(0, Array.from({length: 9}, () => Buffer.alloc(7856, 1)));
+  const outpoint = { txid: f.collateral.getId(), vout: 0 };
+  const body = { network: 'testnet', operation: 'register', collateralOutpoint: outpoint,
+    xpub: 'vpub12345678901234567890', changeAddress: f.payment.address,
+    changes: { service: '1.2.3.5:18369', payoutAddress: f.payment.address, operatorRewardBasisPoints: 0,
+      votingAddress: sdk.sentryP2MRAddress('a7'.repeat(32), network.bech32),
+      boundCollateral: { coldKeyCommitment: cold, bootstrapOwnerRoot: f.ownerRoot } } };
+  const prepared = await f.adapter.prepare(body);
+  assert(sdk.isSentryOwnerDraft(prepared.request));
+  const context = { ...await f.adapter.context('testnet', undefined, outpoint),
+    previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
+  const stripped = bitcoinjs.Transaction.fromHex(context.registration.collateralTransactionHex);
+  assert.equal(stripped.getId(), outpoint.txid);
+  assert.equal(stripped.hasWitnesses(), false);
+  const derived = sdk.bindSentryOwnerDraft(prepared.request, context, { pqOwnerOpening: f.pqOwnerKey.publicKey,
+    pqOwnerCommitment: 'a9'.repeat(32), pqOwnerDerivationNonce: '4d'.repeat(32) });
+  const signed = await sdk.signSentryManagementOperation(derived, context, f.pqOwnerKey, 'owner');
+  const row = { network: 'testnet', prepared };
+  const response = await f.adapter.authorize(row, signed);
+  const psbt = bitcoinjs.Psbt.fromBase64(response.psbt.psbt, { network });
+  assert.equal(psbt.inputCount, 1);
+  assert.equal(Buffer.from(psbt.txInputs[0].hash).reverse().toString('hex'), f.previous.getId());
+  psbt.signAllInputs(f.payer);
+  psbt.finalizeAllInputs();
+  assert.equal((await f.adapter.validateSigned(row, psbt.toBase64())).txid, psbt.extractTransaction().getId());
+});
+
+test('selecting confirmed PAYMENT principal forces it into the registration and selects a separate fee input', async () => {
+  const f = await fixture('pq-v4', { preparationActive: true });
+  f.deployment.selectedFundingRegistration = true;
+  const paymentAddress = sdk.sentryP2MRAddress('c1'.repeat(32), network.bech32);
+  const paymentScript = Buffer.from('5220' + 'c1'.repeat(32), 'hex');
+  const principal = bitcoinjs.Transaction.fromHex(f.previous.toHex());
+  principal.outs[0] = { script: paymentScript, value: 1000000n };
+  const fee = bitcoinjs.Transaction.fromHex(principal.toHex());
+  fee.outs[0].value = 100000n;
+  const coins = new Map([principal, fee].map(tx => [tx.getId(), tx]));
+  const rpc = async (method, args) => {
+    const coin = coins.get(args?.[0]);
+    if (coin && method === 'getrawtransaction') return coin.toHex();
+    if (coin && method === 'gettxout') return { confirmations: 2, scriptPubKey: { hex: paymentScript.toString('hex') } };
+    return f.rpcCall(method, args);
+  };
+  const lib = new syscoinjs.SyscoinJSLib(null, undefined, network);
+  const fundingClient = { ...f.fundingClient,
+    fetchUtxos: async address => { assert.equal(address, paymentAddress);
+      return [principal, fee].map(tx => ({ txid: tx.getId(), vout: 0, confirmations: 2, value: String(tx.outs[0].value) })); },
+    createTransaction: (options, change, outputs, rate, address, utxos, forced) =>
+      lib.createTransaction(options, change, outputs, rate, address, utxos, undefined, forced),
+  };
+  const adapter = createSentryAdapter({ rpcCall: rpc, network: 'testnet', genesisHash: GENESIS, sdk, fundingClient });
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '37'.repeat(32));
+  const root = sdk.sentryCollateralRootFromCommitment(GENESIS, Buffer.from(cold, 'hex').reverse().toString('hex'));
+  const body = { network: 'testnet', operation: 'register', feeRate: 1, xpub: paymentAddress, changeAddress: paymentAddress,
+    fundingOutpoint: { txid: principal.getId(), vout: 0 },
+    changes: { service: '1.2.3.5:18369', collateralAddress: sdk.sentryP2MRAddress(root, network.bech32),
+      collateralKeyCommitment: cold, votingAddress: sdk.sentryP2MRAddress('71'.repeat(32), network.bech32),
+      ownerAddress: sdk.sentryP2MRAddress(f.ownerRoot, network.bech32), payoutAddress: f.payment.address, operatorRewardBasisPoints: 0 } };
+  const prepared = await adapter.prepare(body);
+  assert.deepEqual(prepared.request.fundingOutpoint, body.fundingOutpoint);
+  const tx = sdk.decodeSentryTransaction(prepared.request.transactionHex);
+  assert.deepEqual(new Set(tx.inputs.map(input => input.txid)), new Set(coins.keys()));
+  assert(tx.outputs.some(output => output.scriptHex === '5220' + root && output.valueSatoshis === '1000000'));
+  const ready = await adapter.authorize({ network: 'testnet', prepared }, prepared.request);
+  assert.equal(bitcoinjs.Psbt.fromBase64(ready.psbt.psbt, {network}).inputCount, 2);
+});
+
+test('a PQ vote obtains its collateral key commitment from the confirmed bound output', async () => {
+  const f = await fixture('pq-v4', { preparationActive: true });
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '22'.repeat(32));
+  const bootstrap = '34'.repeat(32), voter = '48'.repeat(32), proposal = '97'.repeat(32);
+  const root = sdk.boundCollateralP2MRRoot(GENESIS, cold, bootstrap);
+  const story = JSON.stringify({ type: 1, name: 'payout' });
+  let collateralScript = '5220' + root;
+  const rpc = async (method, args) => {
+    if (method === 'gobject_get') return { Hash: proposal, ObjectType: 1, fLocalValidity: true, fCachedValid: true,
+      fCachedDelete: false, DataString: story, DataHex: Buffer.from(story).toString('hex') };
+    if (method === 'gettxout') return { confirmations: 2, scriptPubKey: { hex: collateralScript } };
+    if (method === 'getblockhash' && args[0] !== 0) return 'ff'.repeat(32);
+    assert.notEqual(method, 'getrawtransaction', 'votes get registration membership from the active list');
+    const result = await f.rpcCall(method, args);
+    if (method === 'protx_capabilities') result.activationHeight = 1;
+    if (method === 'protx_info') Object.assign(result.state, { pqOwnerKeyEnrollmentHeight: 1,
+      votingAddress: sdk.sentryP2MRAddress(voter, network.bech32), pqVotingCommitment: voter,
+      pqVotingKeyVersion: 1, pqVotingKeyActivationHeight: 1,
+      boundCollateralKeyCommitment: cold, boundCollateralOwnerRoot: bootstrap });
+    return result;
+  };
+  const adapter = createSentryAdapter({ rpcCall: rpc, network: 'testnet', genesisHash: GENESIS, sdk, fundingClient: f.fundingClient });
+  const context = await adapter.votingContext('testnet', proposal, [PROTX]);
+  assert.deepEqual(context.nodes[0].boundCollateral, { coldKeyCommitment: cold, bootstrapOwnerRoot: bootstrap });
+  collateralScript = '5220' + voter;
+  await assert.rejects(adapter.votingContext('testnet', proposal, [PROTX]), { code: 'collateral_commitment_mismatch' });
 });
 
 test('collateral rollover enforces old P2WPKH input, public target, equal principal, and wallet-bound owner opening', async () => {

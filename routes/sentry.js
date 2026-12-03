@@ -13,7 +13,7 @@ function createSentryRouter({ management, sessionMw, csrfMw, limiter, readLimite
   };
   if (readLimiter) router.use(readLimiter);
   router.get('/capabilities', route(() => management.capabilities()));
-  router.get('/context', route((req) => {
+  router.get('/context', (req, res, next) => req.query.collateralTxid ? heavyReadLimiter(req, res, next) : next(), route((req) => {
     const { network, proTxHash, collateralTxid, collateralAddress, collateralVout } = req.query;
     return management.context(network, proTxHash, collateralTxid || collateralAddress
       ? { ...(collateralTxid ? { txid: collateralTxid } : {}), ...(collateralAddress ? { address: collateralAddress } : {}),
