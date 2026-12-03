@@ -274,6 +274,12 @@ test('ordinary funded registration proves the cold policy before signing the fee
   assert.equal(validated.fields.collateralAddress, collateralAddress);
   assert.equal(validated.fields.fundingCollateralKeyCommitment, collateralKeyCommitment);
   assert.equal(validated.fields.collateralSatoshis, '1000000');
+  const stored = { ...row, signed_hex: validated.transactionHex, txid: validated.txid };
+  await f.adapter.validateStored(stored);
+  delete f.deployment.fundedRegistration;
+  const admissionCalls = f.rpcCalls.filter(({ method }) => method === 'testmempoolaccept').length;
+  await assert.rejects(f.adapter.validateStored(stored), { code: 'operation_not_supported' });
+  assert.equal(f.rpcCalls.filter(({ method }) => method === 'testmempoolaccept').length, admissionCalls);
 });
 
 test('pre-funded bound registration approves with the bootstrap owner and signs only fee inputs', async () => {
@@ -307,7 +313,10 @@ test('pre-funded bound registration approves with the bootstrap owner and signs 
   assert.equal(Buffer.from(psbt.txInputs[0].hash).reverse().toString('hex'), f.previous.getId());
   psbt.signAllInputs(f.payer);
   psbt.finalizeAllInputs();
-  assert.equal((await f.adapter.validateSigned(row, psbt.toBase64())).txid, psbt.extractTransaction().getId());
+  const tx = psbt.extractTransaction();
+  assert.equal((await f.adapter.validateSigned(row, psbt.toBase64())).txid, tx.getId());
+  delete f.deployment.boundCollateralRegistration;
+  await assert.rejects(f.adapter.validateStored({ ...row, signed_hex: tx.toHex(), txid: tx.getId() }), { code: 'operation_not_supported' });
 });
 
 test('selecting confirmed PAYMENT principal forces it into the registration and selects a separate fee input', async () => {
@@ -349,6 +358,10 @@ test('selecting confirmed PAYMENT principal forces it into the registration and 
   assert(tx.outputs.some(output => output.scriptHex === '5220' + root && output.valueSatoshis === '1000000'));
   const ready = await adapter.authorize({ network: 'testnet', prepared }, prepared.request);
   assert.equal(bitcoinjs.Psbt.fromBase64(ready.psbt.psbt, {network}).inputCount, 2);
+  delete f.deployment.selectedFundingRegistration;
+  const registration = bitcoinjs.Transaction.fromHex(prepared.request.transactionHex);
+  await assert.rejects(adapter.validateStored({ network: 'testnet', prepared, signed_hex: registration.toHex(), txid: registration.getId() }),
+    { code: 'operation_not_supported' });
 });
 
 test('a PQ vote obtains its collateral key commitment from the confirmed bound output', async () => {
