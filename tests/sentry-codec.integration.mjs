@@ -96,7 +96,12 @@ test('collateral capabilities follow the preparation flag reported by Core', asy
     for (const preparationActive of [false, true]) {
       f.deployment.preparationActive = preparationActive;
       const caps = await f.adapter.capabilities();
-      assert.equal(caps.fundedRegistration, preparationActive && era === 'pq-v4');
+      assert.equal(caps.fundedRegistration, false);
+      f.deployment.selectedFundingRegistration = true;
+      assert.equal((await f.adapter.capabilities()).selectedFundingRegistration, false);
+      delete f.deployment.selectedFundingRegistration;
+      f.deployment.fundedRegistration = true;
+      assert.equal((await f.adapter.capabilities()).fundedRegistration, preparationActive && era === 'pq-v4');
       assert.equal(caps.collateralRollover, preparationActive);
       for (const name of ['boundCollateralRegistration', 'selectedFundingRegistration']) {
         assert.equal(caps[name], false);
@@ -104,6 +109,7 @@ test('collateral capabilities follow the preparation flag reported by Core', asy
         assert.equal((await f.adapter.capabilities())[name], preparationActive && era === 'pq-v4');
         delete f.deployment[name];
       }
+      delete f.deployment.fundedRegistration;
     }
   }
 });
@@ -231,21 +237,42 @@ test('after activation the existing ECDSA owner can enroll the first P2MR owner 
   await f.adapter.authorize({ network: 'testnet', protx_hash: PROTX, prepared }, signed);
 });
 
-test('funded P2MR registration builds a signable fee PSBT with exactly the selected collateral', async () => {
+test('ordinary funded registration proves the cold policy before signing the fee PSBT', async () => {
   const f = await fixture('pq-v4', { preparationActive: true, feeFunds: 2100000n });
   const roleAddress = (role, key) => sdk.sentryP2MRAddress(sdk.sentryP2MRRoot(GENESIS, role, key), network.bech32);
   const collateralAddress = roleAddress('collateral', '37'.repeat(32));
-  const prepared = await f.adapter.prepare({ network: 'testnet', operation: 'register', changes: {
-    service: '1.2.3.5:18369', collateralAddress, ownerAddress: roleAddress('owner', '24'.repeat(32)),
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '37'.repeat(32));
+  const body = { network: 'testnet', operation: 'register', changes: {
+    service: '1.2.3.5:18369', collateralAddress, collateralKeyCommitment: cold, ownerAddress: roleAddress('owner', '24'.repeat(32)),
     votingAddress: roleAddress('voting', '4a'.repeat(32)), payoutAddress: f.payment.address, operatorRewardBasisPoints: 0,
-  }, xpub: 'vpub12345678901234567890', changeAddress: f.payment.address });
+  }, xpub: 'vpub12345678901234567890', changeAddress: f.payment.address };
+  await assert.rejects(f.adapter.prepare(body), { code: 'operation_not_supported' });
+  f.deployment.fundedRegistration = true;
+  const management = createSentryManagement({ adapter: f.adapter, repository: {
+    create: (_userId, _network, _node, prepared) => prepared,
+  } });
+  const { collateralKeyCommitment, ...withoutCommitment } = body.changes;
+  await assert.rejects(management.prepare(1, { ...body, changes: withoutCommitment }), { code: 'invalid_collateral' });
+  await assert.rejects(f.adapter.prepare({ ...body, changes: withoutCommitment }), { code: 'invalid_collateral' });
+  const boundRoot = sdk.boundCollateralP2MRRoot(GENESIS, cold, f.ownerRoot);
+  for (const changes of [
+    { ...body.changes, collateralAddress: sdk.sentryP2MRAddress(boundRoot, network.bech32) },
+    { ...body.changes, collateralKeyCommitment: '53'.repeat(32) },
+  ]) {
+    await assert.rejects(f.adapter.prepare({ ...body, changes }), { code: 'collateral_commitment_mismatch' });
+  }
+  const prepared = await management.prepare(1, body);
   assert.equal(prepared.review.authorizations.length, 0);
   const row = { network: 'testnet', prepared };
+  delete f.deployment.fundedRegistration;
+  await assert.rejects(f.adapter.authorize(row, prepared.request), { code: 'operation_not_supported' });
+  f.deployment.fundedRegistration = true;
   const { psbt } = await f.adapter.authorize(row, prepared.request);
   const signed = bitcoinjs.Psbt.fromBase64(psbt.psbt, { network });
   signed.signAllInputs(f.payer); signed.finalizeAllInputs();
   const validated = await f.adapter.validateSigned(row, signed.toBase64());
   assert.equal(validated.fields.collateralAddress, collateralAddress);
+  assert.equal(validated.fields.fundingCollateralKeyCommitment, collateralKeyCommitment);
   assert.equal(validated.fields.collateralSatoshis, '1000000');
 });
 
@@ -285,6 +312,7 @@ test('pre-funded bound registration approves with the bootstrap owner and signs 
 
 test('selecting confirmed PAYMENT principal forces it into the registration and selects a separate fee input', async () => {
   const f = await fixture('pq-v4', { preparationActive: true });
+  f.deployment.fundedRegistration = true;
   f.deployment.selectedFundingRegistration = true;
   const paymentAddress = sdk.sentryP2MRAddress('c1'.repeat(32), network.bech32);
   const paymentScript = Buffer.from('5220' + 'c1'.repeat(32), 'hex');

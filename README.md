@@ -514,9 +514,10 @@ the funding P2MR account in Pali. Its address identifies the funding
 coins and receives change. Additional coins from that account cover fees.
 The new collateral starts aging in the registration block.
 
-A wallet can fund a new collateral output by supplying `changes.collateralAddress`
-instead of `collateralOutpoint`. This form goes directly to fee-input signing
-after the wallet confirms the selected collateral script and amount. To migrate
+A wallet can also let coin selection fund the new output. Supply
+`changes.collateralAddress` and the descriptor’s `changes.collateralKeyCommitment`
+in Core RPC hex order. Pali checks that the new output has the cold spending
+policy and the required collateral amount before signing the funding inputs. To migrate
 registered P2WPKH collateral, pass `changes.collateralAddress` and
 `changes.collateralKeyCommitment` (Core RPC hex order) on an `updateRegistrar`.
 The selected wallet must control the old collateral input and fund the fee
