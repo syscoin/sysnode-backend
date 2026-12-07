@@ -266,6 +266,9 @@ const PALI_BLOCKBOOK_URL =
     ? process.env.SYSCOIN_BLOCKBOOK_URL.trim()
     : '';
 
+const privateSentry = String(process.env.SYSCOIN_NETWORK || '').trim().toLowerCase() === 'regtest'
+  && Boolean(PALI_BLOCKBOOK_URL);
+
 let paliSyscoinClient = null;
 let paliPsbtBuilder = null;
 let paliNetworkInfo = null;
@@ -299,7 +302,7 @@ if (PALI_NETWORK_KEY && PALI_BLOCKBOOK_URL) {
     paliPsbtBuilder = null;
     paliNetworkInfo = null;
   }
-} else if (PALI_NETWORK_KEY || PALI_BLOCKBOOK_URL) {
+} else if (!privateSentry && (PALI_NETWORK_KEY || PALI_BLOCKBOOK_URL)) {
   // Half-configured: loud warning so the operator notices on boot.
   // eslint-disable-next-line no-console
   console.warn(
@@ -368,9 +371,11 @@ mountAuthAndVault(app, {
   paliChainGuard,
   sentryAdapter: createConfiguredSentryAdapter({
     rpcCall: createSentryRpc(client),
-    network: PALI_NETWORK_KEY,
+    network: privateSentry ? 'regtest' : PALI_NETWORK_KEY,
     genesisHash: String(process.env.SYSCOIN_SENTRY_GENESIS_HASH || '').trim(),
-    fundingClient: paliSyscoinClient,
+    fundingClient: privateSentry
+      ? createDefaultSyscoinClient({ blockbookURL: PALI_BLOCKBOOK_URL, networkKey: 'regtest' })
+      : paliSyscoinClient,
   }),
 });
 

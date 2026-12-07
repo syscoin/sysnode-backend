@@ -414,6 +414,18 @@ enabling management: historical registration and transaction readback use
 `getrawtransaction`. Transport errors or an unavailable/syncing index are not
 treated as transaction absence and do not demote confirmed operation records.
 
+On private Syscoin regtest, Core can advertise the SHA-256 SHRINCS owner suite
+for the next block. The backend checks the genesis and tip across both Core
+capability responses. An HD payment account funding an internal registration
+uses one explicitly selected receive outpoint with enough SYS for collateral
+and fees. Pali checks the fresh change output against its local reservation.
+Only the selected receive address and change address are needed for this flow.
+
+The Sentry SDK archive under `vendor/` is built from commit
+`87ab77fa4b186cd8486c705ca19a3f160b68fd4f` in `sidhujag/sysweb3`.
+The lockfile pins its SHA-512 integrity. CI rebuilds the package from that
+revision and compares the bytes with the lockfile.
+
 `GET /capabilities` and `GET /context` are rate-limited public chain reads for
 wallets. For a large historical collateral transaction, wallets can request
 `GET /collateral-transaction?network=<network>&proTxHash=<registered-node>`.

@@ -6,6 +6,7 @@ import request from 'supertest';
 const sdk = await import(process.env.SENTRY_SDK_TEST_MODULE || '@sidhujag/sysweb3-sentry');
 const require = createRequire(import.meta.url);
 const syscoinjs = require('syscoinjs-lib');
+const { createDefaultSyscoinClient } = require('../lib/proposalPsbt');
 const { createSentryAdapter, createConfiguredSentryAdapter } = require('../lib/sentryAdapter');
 const { createSentryManagement } = require('../lib/sentryManagement');
 const { createSentryRouter } = require('../routes/sentry');
@@ -15,7 +16,12 @@ const ECPair = require('ecpair').ECPairFactory(require('@bitcoinerlab/secp256k1'
 const GENESIS = '12'.repeat(32);
 const PROTX = '23'.repeat(32);
 
-async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n, collateralPublicKey } = {}) {
+async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n, collateralPublicKey, privateChain = false } = {}) {
+  const chainName = privateChain ? 'regtest' : 'test';
+  const networkKey = privateChain ? 'regtest' : 'testnet';
+  const network = privateChain ? createDefaultSyscoinClient({ blockbookURL: 'http://127.0.0.1', networkKey: 'regtest' }).network
+    : syscoinjs.utils.syscoinNetworks.testnet;
+  const genesisHash = privateChain ? '28a2c2d251f46fac05ade79085cbcb2ae4ec67ea24f1f1c7b40a348c00521194' : GENESIS;
   const operator = era === 'legacy-v3'
     ? await sdk.importSentryOperatorKey('bls-basic', '00'.repeat(31) + '01')
     : await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '03'.repeat(48));
@@ -28,17 +34,17 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
   previous.addOutput(payment.output, feeFunds);
   const collateral = bitcoinjs.Transaction.fromHex(previous.toHex()); collateral.locktime = 1;
   const priorCollateral = bitcoinjs.Transaction.fromHex(collateral.toHex()); priorCollateral.locktime = 2;
-  if (collateralPublicKey) priorCollateral.outs[0].script = Buffer.from('5220' + sdk.sentryP2MRRoot(GENESIS, 'collateral', collateralPublicKey), 'hex');
+  if (collateralPublicKey) priorCollateral.outs[0].script = Buffer.from('5220' + sdk.sentryP2MRRoot(genesisHash, 'collateral', collateralPublicKey), 'hex');
   const pqOwnerKey = pqOwner ? await sdk.importSentryAuthorityKey('owner', 'slh-dsa-shake-128s',
     (await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '06'.repeat(48))).secretKey) : undefined;
-  const ownerRoot = pqOwnerKey && sdk.sentryP2MRRoot(GENESIS, 'owner', pqOwnerKey.publicKey);
+  const ownerRoot = pqOwnerKey && sdk.sentryP2MRRoot(genesisHash, 'owner', pqOwnerKey.publicKey);
   const rpcCalls = [];
   const deployment = { preparationActive };
   let nevmAddress = '';
   const record = {
     publicKey: operator.publicKey, keyVersion: 1, recordVersion: 1, profile: 1,
     hasGlobalKey: true, active: true, revokedHeight: -1,
-    childKeyCommitment: '01000200eb0010000100000064000000' + '66'.repeat(32) + '77'.repeat(32), activatedHeight: 1, genesisHash: GENESIS,
+    childKeyCommitment: '01000200eb0010000100000064000000' + '66'.repeat(32) + '77'.repeat(32), activatedHeight: 1, genesisHash: genesisHash,
     height: 10, blockHash: 'ff'.repeat(32),
   };
   const node = { proTxHash: PROTX, operatorPublicKey: operator.publicKey, service: '1.2.3.4:18369',
@@ -49,15 +55,15 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
   };
   const rpcCall = async (method, args) => {
     rpcCalls.push({ method, args });
-    if (method === 'getblockchaininfo') return { chain: 'test' };
-    if (method === 'getblockhash') return GENESIS;
-    if (method === 'protx_capabilities') return { version: 1, genesisHash: GENESIS, network: 'test', era, height: 10, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', ...deployment };
+    if (method === 'getblockchaininfo') return { chain: chainName, bestblockhash: 'ff'.repeat(32), p2mr: deployment.p2mr };
+    if (method === 'getblockhash') return genesisHash;
+    if (method === 'protx_capabilities') return { version: 1, genesisHash: genesisHash, network: chainName, era, height: 10, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', ...deployment };
     if (method === 'protx_info') return { proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0, state: { pubKeyOperator: operator.publicKey, ownerAddress: pqOwner ? sdk.sentryP2MRAddress(ownerRoot, network.bech32) : ownerPayment.address,
       registeredHeight: 1,
       ...(pqOwner ? { ownerKeyType: 'slh-dsa', pqOwnerCommitment: ownerRoot, pqOwnerKeyVersion: 1, pqOwnerKeyActivationHeight: 5, pqOwnerDerivationNonce: '00'.repeat(32) } : {}),
       votingAddress: payment.address, payoutAddress: node.payoutAddress, operatorPayoutAddress: node.operatorPayoutAddress,
       PoSeBanHeight: banned ? 10 : -1, confirmedHash: '45'.repeat(32), service: node.service, nevmAddress } };
-    if (method === 'protx_operator_key_info') { assert.deepEqual(args, [PROTX, true]); return enrolled ? record : { hasGlobalKey: false, active: false, revokedHeight: -1, genesisHash: GENESIS, height: 10, blockHash: 'ff'.repeat(32) }; }
+    if (method === 'protx_operator_key_info') { assert.deepEqual(args, [PROTX, true]); return enrolled ? record : { hasGlobalKey: false, active: false, revokedHeight: -1, genesisHash: genesisHash, height: 10, blockHash: 'ff'.repeat(32) }; }
     if (method === 'protx_list') return [{ proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0 }];
     if (method === 'getrawtransaction') return args[1] === true ? { txid: args[0], blockhash: 'ff'.repeat(32), confirmations: 1 } : args[0] === collateral.getId() ? collateral.toHex()
       : args[0] === priorCollateral.getId() ? priorCollateral.toHex() : previous.toHex();
@@ -67,7 +73,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     throw new Error(`unexpected ${method}`);
   };
   const fundingClient = {
-    bitcoinjs, network, networkKey: 'testnet',
+    bitcoinjs, network, networkKey,
     async fetchUtxos() { return [{ txid: previous.getId(), vout: 0, confirmations: 1 }, { txid: node.collateralOutpoint.txid, vout: 0, confirmations: 100, address: payment.address, value: '1000000' }, { txid: '34'.repeat(32), vout: 0, confirmations: 1, assetInfo: {} }, { txid: '35'.repeat(32), vout: 0, confirmations: 0 }]; },
     async createTransaction(options, address, outputs, rate, xpub, unspent, forced) {
       assert.deepEqual(unspent.utxos, [{ txid: previous.getId(), vout: 0, confirmations: 1 }]);
@@ -86,8 +92,8 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
       return { psbt };
     },
   };
-  const adapter = createSentryAdapter({ rpcCall, network: 'testnet', genesisHash: GENESIS, sdk, fundingClient });
-  return { adapter, rpcCall, fundingClient, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, deployment, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
+  const adapter = createSentryAdapter({ rpcCall, network: networkKey, genesisHash, sdk, fundingClient });
+  return { adapter, rpcCall, fundingClient, genesisHash, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, deployment, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
 }
 
 test('collateral capabilities follow the preparation flag reported by Core', async () => {
@@ -492,4 +498,92 @@ for (const era of ['legacy-v3', 'pq-v4']) test(`${era}: revocation requires the 
   const signed = await sdk.signSentryManagementOperation(prepared.request, context, key);
   assert.equal(signed.complete, true);
   await f.adapter.authorize({ network: 'testnet', protx_hash: PROTX, prepared }, signed);
+});
+
+test('private HD registration uses only the approved outpoint, reserves distinct change and rechecks the chain capability', async () => {
+  const f = await fixture('pq-v4', { preparationActive: true, privateChain: true });
+  const { genesisHash } = f;
+  const network = f.fundingClient.network;
+  const changeAddress = sdk.sentryP2MRAddress('d3'.repeat(32), network.bech32);
+  f.deployment.fundedRegistration = true;
+  f.deployment.selectedFundingRegistration = true;
+  const paymentAddress = sdk.sentryP2MRAddress('c1'.repeat(32), network.bech32);
+  const paymentScript = Buffer.from('5220' + 'c1'.repeat(32), 'hex');
+  const principal = bitcoinjs.Transaction.fromHex(f.previous.toHex());
+  principal.outs[0] = { script: paymentScript, value: 1200000n };
+  const fee = bitcoinjs.Transaction.fromHex(principal.toHex());
+  fee.outs[0].value = 100000n;
+  const coins = new Map([principal, fee].map(tx => [tx.getId(), tx]));
+  const rpc = async (method, args) => {
+    const coin = coins.get(args?.[0]);
+    if (coin && method === 'getrawtransaction') return coin.toHex();
+    if (coin && method === 'gettxout') return { confirmations: 2, scriptPubKey: { hex: paymentScript.toString('hex') } };
+    return f.rpcCall(method, args);
+  };
+  const lib = new syscoinjs.SyscoinJSLib(null, undefined, network);
+  const fundingClient = { ...f.fundingClient,
+    fetchUtxos: async address => { assert.equal(address, paymentAddress);
+      return [principal, fee].map(tx => ({ txid: tx.getId(), vout: 0, confirmations: 2, value: String(tx.outs[0].value) })); },
+    createTransaction: (options, change, outputs, rate, address, utxos, forced) => {
+      assert.deepEqual(options.regtestShrincsPaymentAddresses, [paymentAddress]);
+      assert.equal(utxos.utxos.length, 1);
+      assert.equal(syscoinjs.utils.sanitizeBlockbookUTXOs(address, utxos, network, options).utxos[0].type, 'P2MR_SHRINCS_STATELESS');
+      return lib.createTransaction(options, change, outputs, rate, address, utxos, undefined, forced);
+    },
+  };
+  const adapter = createSentryAdapter({ rpcCall: rpc, network: 'regtest', genesisHash: genesisHash, sdk, fundingClient });
+  const cold = sdk.sentryColdKeyCommitment(genesisHash, '37'.repeat(32));
+  const root = sdk.sentryCollateralRootFromCommitment(genesisHash, Buffer.from(cold, 'hex').reverse().toString('hex'));
+  const body = { network: 'regtest', operation: 'register', feeRate: 1, xpub: paymentAddress, changeAddress, fundingProfile: 'p2mr-hd-v1',
+    fundingOutpoint: { txid: principal.getId(), vout: 0 },
+    changes: { service: '1.2.3.5:18369', collateralAddress: sdk.sentryP2MRAddress(root, network.bech32),
+      collateralKeyCommitment: cold, votingAddress: sdk.sentryP2MRAddress('71'.repeat(32), network.bech32),
+      ownerAddress: sdk.sentryP2MRAddress(f.ownerRoot, network.bech32), payoutAddress: f.payment.address, operatorRewardBasisPoints: 0 } };
+  await assert.rejects(adapter.prepare(body), { code: 'selected_p2mr_account_required' });
+  f.deployment.p2mr = { genesisHash, nextBlockHeight: 11, preparationActive: true, shrincsPaymentActive: true, shrincsOwnerActive: true };
+  f.deployment.shrincsOwnerActive = true;
+  assert.ok((await adapter.capabilities()).schemes.includes('shrincs-sha256'));
+  await assert.rejects(adapter.prepare({ ...body, changeAddress: paymentAddress }), { code: 'bad_change_address' });
+  await assert.rejects(adapter.prepare({ ...body, fundingOutpoint: undefined }), { code: 'selected_p2mr_account_required' });
+  const prepared = await adapter.prepare(body);
+  const tx = sdk.decodeSentryTransaction(prepared.request.transactionHex);
+  assert.deepEqual(tx.inputs.map(input => input.txid), [principal.getId()]);
+  assert.ok(tx.outputs.some(o => o.scriptHex === '5220' + 'd3'.repeat(32)));
+  assert.equal(prepared.usesShrincsFunding, true);
+  const priced = bitcoinjs.Transaction.fromHex(prepared.request.transactionHex);
+  priced.setWitness(0, [Buffer.alloc(5777), Buffer.alloc(48), Buffer.alloc(68), Buffer.alloc(33)]);
+  const actualFee = 1200000n - priced.outs.reduce((sum, output) => sum + output.value, 0n);
+  assert.ok(actualFee >= BigInt(priced.virtualSize()), 'quoted fee must cover the full stateless spending witness');
+  const realBuild = fundingClient.createTransaction;
+  fundingClient.createTransaction = async (...args) => {
+    const funded = await realBuild(...args);
+    funded.psbt.addOutput({ address: f.payment.address, value: 1n });
+    return funded;
+  };
+  await assert.rejects(adapter.prepare(body), { code: 'invalid_funding_outputs' });
+  fundingClient.createTransaction = realBuild;
+  f.deployment.p2mr.nextBlockHeight = 12;
+  assert.equal((await adapter.capabilities()).schemes.includes('shrincs-sha256'), false);
+  await assert.rejects(adapter.validateStored({ network: 'regtest', prepared, signed_hex: prepared.request.transactionHex,
+    txid: bitcoinjs.Transaction.fromHex(prepared.request.transactionHex).getId() }), { code: 'operation_not_supported' });
+});
+
+test('management recognizes the owner type and suite emitted by Core', async () => {
+  const f = await fixture('pq-v4', { preparationActive: true, privateChain: true });
+  const root = sdk.sentryP2MRRoot(f.genesisHash, 'owner', '41'.repeat(48), 0xc6);
+  let suite = 'shrincs-sha256';
+  const rpc = async (method, args) => {
+    const reply = await f.rpcCall(method, args);
+    if (method === 'protx_info') Object.assign(reply.state, {
+      ownerKeyType: 'shrincs-sha256', pqOwnerSuite: suite, pqOwnerCommitment: root,
+      ownerAddress: sdk.sentryP2MRAddress(root, 'bcrt'),
+    });
+    return reply;
+  };
+  const adapter = createSentryAdapter({ rpcCall: rpc, network: 'regtest', genesisHash: f.genesisHash, sdk, fundingClient: f.fundingClient });
+  const context = await adapter.context('regtest', PROTX);
+  assert.equal(context.node.pqOwnerRecord.leafVersion, 0xc6);
+  assert.equal(context.node.pqOwnerRecord.commitment, root);
+  suite = 'slh-shake-128s';
+  await assert.rejects(adapter.context('regtest', PROTX), { code: 'invalid_authority_record' });
 });
