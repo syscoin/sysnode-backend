@@ -587,3 +587,36 @@ test('management recognizes the owner type and suite emitted by Core', async () 
   suite = 'slh-shake-128s';
   await assert.rejects(adapter.context('regtest', PROTX), { code: 'invalid_authority_record' });
 });
+
+
+test('legacy owners omit every PQ owner field in Core RPC responses', async () => {
+  const f = await fixture();
+  let fields = { ownerKeyType: 'ecdsa' };
+  const rpcCall = async (method, args) => {
+    const response = await f.rpcCall(method, args);
+    if (method === 'protx_info') Object.assign(response.state, fields);
+    return response;
+  };
+  const adapter = createSentryAdapter({ rpcCall, network: 'testnet', genesisHash: f.genesisHash, sdk, fundingClient: f.fundingClient });
+  assert.equal((await adapter.context('testnet', PROTX)).node.pqOwnerRecord, undefined);
+  for (const [name, value] of Object.entries({
+    pqOwnerSuite: null, pqOwnerKeyVersion: 0, pqOwnerCommitment: '', pqOwnerDerivationNonce: null,
+    pqOwnerKeyActivationHeight: 0, pqOwnerKeyEnrollmentHeight: 0,
+  })) {
+    fields = { ownerKeyType: 'ecdsa', [name]: value };
+    await assert.rejects(adapter.context('testnet', PROTX), { code: 'invalid_authority_record' });
+  }
+});
+
+test('private Sentry initialization isolates failures and requires the exact regtest genesis', async () => {
+  const f = await fixture('legacy-v3', { privateChain: true });
+  let attempts = 0;
+  const options = { network: 'regtest', genesisHash: f.genesisHash, rpcCall: f.rpcCall,
+    createRegtestFundingClient() { attempts++; throw new Error('fixture initialization failed'); } };
+  assert.equal(createConfiguredSentryAdapter({ ...options, genesisHash: GENESIS }), null);
+  assert.equal(attempts, 0);
+  assert.equal(createConfiguredSentryAdapter(options), null);
+  assert.equal(attempts, 1);
+  const configured = createConfiguredSentryAdapter({ ...options, createRegtestFundingClient: () => f.fundingClient });
+  assert.equal((await configured.capabilities()).network, 'regtest');
+});

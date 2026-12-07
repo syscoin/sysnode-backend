@@ -373,9 +373,10 @@ mountAuthAndVault(app, {
     rpcCall: createSentryRpc(client),
     network: privateSentry ? 'regtest' : PALI_NETWORK_KEY,
     genesisHash: String(process.env.SYSCOIN_SENTRY_GENESIS_HASH || '').trim(),
-    fundingClient: privateSentry
-      ? createDefaultSyscoinClient({ blockbookURL: PALI_BLOCKBOOK_URL, networkKey: 'regtest' })
-      : paliSyscoinClient,
+    fundingClient: paliSyscoinClient,
+    createRegtestFundingClient: privateSentry
+      ? () => createDefaultSyscoinClient({ blockbookURL: PALI_BLOCKBOOK_URL, networkKey: 'regtest' })
+      : undefined,
   }),
 });
 
