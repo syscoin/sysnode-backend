@@ -16,12 +16,15 @@ const ECPair = require('ecpair').ECPairFactory(require('@bitcoinerlab/secp256k1'
 const GENESIS = '12'.repeat(32);
 const PROTX = '23'.repeat(32);
 
-async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n, collateralPublicKey, privateChain = false } = {}) {
-  const chainName = privateChain ? 'regtest' : 'test';
-  const networkKey = privateChain ? 'regtest' : 'testnet';
-  const network = privateChain ? createDefaultSyscoinClient({ blockbookURL: 'http://127.0.0.1', networkKey: 'regtest' }).network
-    : syscoinjs.utils.syscoinNetworks.testnet;
-  const genesisHash = privateChain ? '28a2c2d251f46fac05ade79085cbcb2ae4ec67ea24f1f1c7b40a348c00521194' : GENESIS;
+async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n, collateralPublicKey, privateChain = false, releaseNetwork } = {}) {
+  const networkKey = releaseNetwork ?? (privateChain ? 'regtest' : 'testnet');
+  const chainName = { mainnet: 'main', testnet: 'test', regtest: 'regtest' }[networkKey];
+  const network = createDefaultSyscoinClient({ blockbookURL: 'http://127.0.0.1', networkKey }).network;
+  const genesisHash = networkKey === 'regtest' ? '28a2c2d251f46fac05ade79085cbcb2ae4ec67ea24f1f1c7b40a348c00521194'
+    : releaseNetwork ? ({
+      mainnet: '0000022642db0346b6e01c2a397471f4f12e65d4f4251ec96c1f85367a61a7ab',
+      testnet: '0000066e1a6b9cfeac8295dce0cc8d9170690a74bc4878cf8a0b412554f5c222',
+    })[networkKey] : GENESIS;
   const operator = era === 'legacy-v3'
     ? await sdk.importSentryOperatorKey('bls-basic', '00'.repeat(31) + '01')
     : await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '03'.repeat(48));
@@ -55,9 +58,9 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
   };
   const rpcCall = async (method, args) => {
     rpcCalls.push({ method, args });
-    if (method === 'getblockchaininfo') return { chain: chainName, bestblockhash: 'ff'.repeat(32), p2mr: deployment.p2mr };
+    if (method === 'getblockchaininfo') return { chain: chainName, blocks: deployment.infoBlocks ?? 10, bestblockhash: deployment.infoBlockHash ?? 'ff'.repeat(32), p2mr: deployment.p2mr };
     if (method === 'getblockhash') return genesisHash;
-    if (method === 'protx_capabilities') return { version: 1, genesisHash: genesisHash, network: chainName, era, height: 10, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', ...deployment };
+    if (method === 'protx_capabilities') return { version: 1, genesisHash: genesisHash, network: chainName, era, height: 10, nextBlockHeight: 11, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', ...deployment };
     if (method === 'protx_info') return { proTxHash: PROTX, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0, state: { pubKeyOperator: operator.publicKey, ownerAddress: pqOwner ? sdk.sentryP2MRAddress(ownerRoot, network.bech32) : ownerPayment.address,
       registeredHeight: 1,
       ...(pqOwner ? { ownerKeyType: 'slh-dsa', pqOwnerCommitment: ownerRoot, pqOwnerKeyVersion: 1, pqOwnerKeyActivationHeight: 5, pqOwnerDerivationNonce: '00'.repeat(32) } : {}),
@@ -500,8 +503,9 @@ for (const era of ['legacy-v3', 'pq-v4']) test(`${era}: revocation requires the 
   await f.adapter.authorize({ network: 'testnet', protx_hash: PROTX, prepared }, signed);
 });
 
-test('private HD registration uses only the approved outpoint, reserves distinct change and rechecks the chain capability', async () => {
-  const f = await fixture('pq-v4', { preparationActive: true, privateChain: true });
+for (const releaseNetwork of ['regtest', 'testnet', 'mainnet']) test(
+  `${releaseNetwork} HD registration requires the same-tip release suite, scopes fee sizing and reserves distinct change`, async () => {
+  const f = await fixture('pq-v4', { preparationActive: true, releaseNetwork });
   const { genesisHash } = f;
   const network = f.fundingClient.network;
   const changeAddress = sdk.sentryP2MRAddress('d3'.repeat(32), network.bech32);
@@ -525,24 +529,66 @@ test('private HD registration uses only the approved outpoint, reserves distinct
     fetchUtxos: async address => { assert.equal(address, paymentAddress);
       return [principal, fee].map(tx => ({ txid: tx.getId(), vout: 0, confirmations: 2, value: String(tx.outs[0].value) })); },
     createTransaction: (options, change, outputs, rate, address, utxos, forced) => {
-      assert.deepEqual(options.regtestShrincsPaymentAddresses, [paymentAddress]);
+      assert.deepEqual(options.shrincsPayment, {
+        status: { chain: { mainnet: 'main', testnet: 'test', regtest: 'regtest' }[releaseNetwork], blocks: 10, p2mr: {
+          genesisHash, nextBlockHeight: 11, preparationActive: true, shrincsPaymentActive: true, paymentSignatureSuite: 'shrincs-sha256-v1',
+        } }, addresses: [paymentAddress],
+      });
+      assert.equal(options.regtestShrincsPaymentAddresses, undefined);
       assert.equal(utxos.utxos.length, 1);
       assert.equal(syscoinjs.utils.sanitizeBlockbookUTXOs(address, utxos, network, options).utxos[0].type, 'P2MR_SHRINCS_STATELESS');
       return lib.createTransaction(options, change, outputs, rate, address, utxos, undefined, forced);
     },
   };
-  const adapter = createSentryAdapter({ rpcCall: rpc, network: 'regtest', genesisHash: genesisHash, sdk, fundingClient });
+  const adapter = createSentryAdapter({ rpcCall: rpc, network: releaseNetwork, genesisHash, sdk, fundingClient });
   const cold = sdk.sentryColdKeyCommitment(genesisHash, '37'.repeat(32));
   const root = sdk.sentryCollateralRootFromCommitment(genesisHash, Buffer.from(cold, 'hex').reverse().toString('hex'));
-  const body = { network: 'regtest', operation: 'register', feeRate: 1, xpub: paymentAddress, changeAddress, fundingProfile: 'p2mr-hd-v1',
+  const body = { network: releaseNetwork, operation: 'register', feeRate: 1, xpub: paymentAddress, changeAddress, fundingProfile: 'p2mr-hd-v1',
     fundingOutpoint: { txid: principal.getId(), vout: 0 },
     changes: { service: '1.2.3.5:18369', collateralAddress: sdk.sentryP2MRAddress(root, network.bech32),
       collateralKeyCommitment: cold, votingAddress: sdk.sentryP2MRAddress('71'.repeat(32), network.bech32),
       ownerAddress: sdk.sentryP2MRAddress(f.ownerRoot, network.bech32), payoutAddress: f.payment.address, operatorRewardBasisPoints: 0 } };
   await assert.rejects(adapter.prepare(body), { code: 'selected_p2mr_account_required' });
-  f.deployment.p2mr = { genesisHash, nextBlockHeight: 11, preparationActive: true, shrincsPaymentActive: true, shrincsOwnerActive: true };
+  const next = { genesisHash, nextBlockHeight: 11, preparationActive: true, shrincsPaymentActive: true,
+    paymentSignatureSuite: 'shrincs-sha256-v1', shrincsOwnerActive: true };
+  f.deployment.p2mr = { ...next, paymentSignatureSuite: undefined };
   f.deployment.shrincsOwnerActive = true;
-  assert.ok((await adapter.capabilities()).schemes.includes('shrincs-sha256'));
+  await assert.rejects(adapter.prepare(body), { code: 'selected_p2mr_account_required' });
+  if (releaseNetwork === 'testnet') {
+    for (const invalid of [{ genesisHash: '12'.repeat(32) }, { preparationActive: false },
+      { shrincsPaymentActive: false }, { paymentSignatureSuite: 'unknown' }, { nextBlockHeight: 12 }]) {
+      f.deployment.p2mr = { ...next, ...invalid };
+      assert.equal((await adapter.capabilities()).shrincsPaymentActive, false);
+    }
+    f.deployment.p2mr = next;
+    f.deployment.infoBlocks = 11;
+    assert.equal((await adapter.capabilities()).shrincsPaymentActive, false);
+    delete f.deployment.infoBlocks;
+    f.deployment.nextBlockHeight = 12;
+    assert.equal((await adapter.capabilities()).shrincsPaymentActive, false);
+    delete f.deployment.nextBlockHeight;
+    f.deployment.infoBlockHash = 'af'.repeat(32);
+    assert.equal((await adapter.capabilities()).shrincsPaymentActive, false);
+    delete f.deployment.infoBlockHash;
+    f.deployment.preparationActive = false;
+    assert.equal((await adapter.capabilities()).shrincsPaymentActive, false);
+    f.deployment.preparationActive = true;
+    f.deployment.p2mr = { ...next, shrincsOwnerActive: false };
+    assert.equal((await adapter.capabilities()).allowShrincsOwner, false);
+    f.deployment.p2mr = next;
+    f.deployment.shrincsOwnerActive = false;
+    const paymentOnly = await adapter.capabilities();
+    assert.equal(paymentOnly.shrincsPaymentActive, true);
+    assert.equal(paymentOnly.allowShrincsOwner, false);
+    f.deployment.shrincsOwnerActive = true;
+  }
+  f.deployment.p2mr = { ...next };
+  const flags = await adapter.capabilities();
+  assert.equal(flags.shrincsPaymentActive, true);
+  assert.ok(flags.schemes.includes('shrincs-sha256'));
+  assert.equal(Object.hasOwn(flags, 'shrincsPaymentStatus'), false);
+  const context = await adapter.context(releaseNetwork, undefined, { address: body.changes.collateralAddress, vout: 0 });
+  assert.equal(Object.hasOwn(context, 'shrincsPaymentStatus'), false);
   await assert.rejects(adapter.prepare({ ...body, changeAddress: paymentAddress }), { code: 'bad_change_address' });
   await assert.rejects(adapter.prepare({ ...body, fundingOutpoint: undefined }), { code: 'selected_p2mr_account_required' });
   const prepared = await adapter.prepare(body);
@@ -564,7 +610,7 @@ test('private HD registration uses only the approved outpoint, reserves distinct
   fundingClient.createTransaction = realBuild;
   f.deployment.p2mr.nextBlockHeight = 12;
   assert.equal((await adapter.capabilities()).schemes.includes('shrincs-sha256'), false);
-  await assert.rejects(adapter.validateStored({ network: 'regtest', prepared, signed_hex: prepared.request.transactionHex,
+  await assert.rejects(adapter.validateStored({ network: releaseNetwork, prepared, signed_hex: prepared.request.transactionHex,
     txid: bitcoinjs.Transaction.fromHex(prepared.request.transactionHex).getId() }), { code: 'operation_not_supported' });
 });
 

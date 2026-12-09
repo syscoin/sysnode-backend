@@ -53,7 +53,7 @@
     "numeral": "2.0.6",
     "papaparse": "^5.5.3",
     "pretty-ms": "6.0.1",
-    "syscoinjs-lib": "git+https://github.com/syscoin/syscoinjs-lib.git#2e7cdefe82518a713bead24c6837ff581014a9e0",
+    "syscoinjs-lib": "git+https://github.com/syscoin/syscoinjs-lib.git#f61ac208411b427fbca381faaf4b7b7e9579a7f0",
     "websocket": "1.0.34",
     "zod": "4.6.7"
   },
