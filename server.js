@@ -1,6 +1,6 @@
 const express = require('express');
 const cors = require('cors');
-const bodyParser = require('body-parser');
+const { parseNonSentryJson } = require('./lib/sentryBodyLimits');
 const cookieParser = require('cookie-parser');
 const helmet = require('helmet');
 
@@ -92,7 +92,7 @@ app.set(
 
 // Security headers apply everywhere. helmet defaults are safe for JSON APIs.
 app.use(helmet());
-app.use(bodyParser.json({ limit: '256kb' }));
+app.use(parseNonSentryJson);
 app.use(cookieParser());
 
 // -----------------------------------------------------------------------------
@@ -260,6 +260,9 @@ const PALI_BLOCKBOOK_URL =
     ? process.env.SYSCOIN_BLOCKBOOK_URL.trim()
     : '';
 
+const privateSentry = String(process.env.SYSCOIN_NETWORK || '').trim().toLowerCase() === 'regtest'
+  && Boolean(PALI_BLOCKBOOK_URL);
+
 let paliSyscoinClient = null;
 let paliPsbtBuilder = null;
 let paliNetworkInfo = null;
@@ -293,7 +296,7 @@ if (PALI_NETWORK_KEY && PALI_BLOCKBOOK_URL) {
     paliPsbtBuilder = null;
     paliNetworkInfo = null;
   }
-} else if (PALI_NETWORK_KEY || PALI_BLOCKBOOK_URL) {
+} else if (!privateSentry && (PALI_NETWORK_KEY || PALI_BLOCKBOOK_URL)) {
   // Half-configured: loud warning so the operator notices on boot.
   // eslint-disable-next-line no-console
   console.warn(
@@ -362,9 +365,12 @@ mountAuthAndVault(app, {
   paliChainGuard,
   sentryAdapter: createConfiguredSentryAdapter({
     rpcCall: createSentryRpc(client),
-    network: PALI_NETWORK_KEY,
+    network: privateSentry ? 'regtest' : PALI_NETWORK_KEY,
     genesisHash: String(process.env.SYSCOIN_SENTRY_GENESIS_HASH || '').trim(),
     fundingClient: paliSyscoinClient,
+    createRegtestFundingClient: privateSentry
+      ? () => createDefaultSyscoinClient({ blockbookURL: PALI_BLOCKBOOK_URL, networkKey: 'regtest' })
+      : undefined,
   }),
 });
 
