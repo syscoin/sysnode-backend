@@ -21,13 +21,6 @@ should use lowercase.
 - `GET  /mnlist` — fresh `masternode_list` RPC passthrough
 - `POST /mnsearch` — paginated/searched view over the in-memory tracker snapshot
 - `POST /govlist` — active + historical governance proposals (Syscoin Core `gobject list`)
-- `GET /api/privacy/v1/pools/:poolId/snapshot` — anonymous Classic ETH
-  pool snapshots for local wallet verification; see [configuration and protocol](docs/privacy-index.md).
-- `GET /api/privacy/v1/relayers` — anonymous Classic ETH
-  relayer discovery; see [source checks and endpoint boundaries](docs/privacy-relayers.md).
-
-For a local privacy-only API without the other Sysnode services, see
-[local privacy API setup](docs/privacy-standalone.md).
 
 Authenticated routes (cookie + CSRF, same-site):
 
@@ -35,6 +28,7 @@ Authenticated routes (cookie + CSRF, same-site):
 - `/vault` — encrypted per-user blob (notification prefs, proposal drafts; one row per user, conditional GET/PUT with ETag)
 - `/gov/*` — masternode lookup, vote relay, vote receipts (`/gov/mns/lookup`, `/gov/vote`, `/gov/receipts`, …)
 - `/gov/proposals/*` — governance proposal wizard, submissions, collateral PSBT
+- `/api/recovery/*` — enrollment and monitoring for [Smart Account recovery alerts](docs/recovery-alerts.md)
 
 ## Requirements
 
@@ -56,17 +50,15 @@ nvm install && nvm use       # exact version from .nvmrc
 npm ci
 cp .env.example .env        # then edit — see .env.example for inline docs
 npm run dev                 # nodemon on :3001
-npm test                    # full jest suite (~830 cases)
-npm run audit:prod          # fail on critical production dependency issues
+npm test                    # full Jest suite
+npm run audit:prod          # fail on high or critical production dependency issues
 ```
 
 ## Dependency Audit Triage
 
 `npm run audit:prod` is wired into CI and fails on high or critical production
-vulnerabilities. The pinned `syscoinjs-lib` dependency uses ethers v6; the backend
-does not call ethers directly. Remaining low/moderate findings include the
-transitive Ethereum proof stack and other application dependencies. Review the
-current audit output rather than applying `npm audit fix --force`, which can
+vulnerabilities. The recovery-alert monitor uses ethers v6 for contract reads.
+Review the current audit output before updating dependencies. Forced updates can
 replace the transaction library with an incompatible version.
 
 `pm2` is intentionally not an application dependency. If you use it for process
