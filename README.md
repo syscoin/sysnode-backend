@@ -414,8 +414,6 @@ and fees. Pali checks the fresh change output against its local reservation.
 Only the selected receive address and change address are needed for this flow.
 
 Install the published `@sidhujag/sysweb3-sentry` package with `npm ci`.
-Publish the SDK release before merging this application. Only prepublication
-CI builds the reviewed candidate and checks it against the npm lockfile.
 
 For public SHRINCS owners the adapter derives the SDK profile from the
 configured Core node at preparation and again when reviewing the signed
