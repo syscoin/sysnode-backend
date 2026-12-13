@@ -32,30 +32,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout reviewed Sentry SDK
+        uses: actions/checkout@v4
+        with:
+          repository: sidhujag/sysweb3
+          ref: f8630ec7f51db5d17d08b82e33c8ab1065634ca7
+          path: sdk-review
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: sdk-review/.nvmrc
+
+      - name: Reproduce the vendored Sentry SDK with its release toolchain
+        run: |
+          npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
+          npm --prefix sdk-review/packages/sysweb3-sentry run build
+          archive=$(cd sdk-review/packages/sysweb3-sentry && npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP")
+          cmp "$RUNNER_TEMP/$archive" "vendor/$archive"
+          rm -rf sdk-review
+
       - name: Set up Node ${{ matrix.node }}
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-
-      - name: Checkout reviewed Sentry SDK
-        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
-        uses: actions/checkout@v4
-        with:
-          repository: sidhujag/sysweb3
-          ref: 131f95348faae6373b087d3b2ae1bf2bea57eed8
-          path: sdk-review
-          persist-credentials: false
-
-      - name: Cache reviewed Sentry SDK
-        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
-        run: |
-          npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
-          npm --prefix sdk-review/packages/sysweb3-sentry run build
-          mkdir -p "$RUNNER_TEMP/reviewed-sentry"
-          (cd sdk-review/packages/sysweb3-sentry && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/reviewed-sentry")
-          node scripts/cache-reviewed-sentry-sdk.cjs "$RUNNER_TEMP/reviewed-sentry"
-          rm -rf sdk-review
 
       - name: Install
         # `npm ci` is strict about package-lock.json; if the lock
@@ -82,23 +83,6 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           cache: npm
-      - name: Checkout reviewed Sentry SDK
-        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
-        uses: actions/checkout@v4
-        with:
-          repository: sidhujag/sysweb3
-          ref: 131f95348faae6373b087d3b2ae1bf2bea57eed8
-          path: sdk-review
-          persist-credentials: false
-      - name: Cache reviewed Sentry SDK
-        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
-        run: |
-          npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
-          npm --prefix sdk-review/packages/sysweb3-sentry run build
-          mkdir -p "$RUNNER_TEMP/reviewed-sentry"
-          (cd sdk-review/packages/sysweb3-sentry && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/reviewed-sentry")
-          node scripts/cache-reviewed-sentry-sdk.cjs "$RUNNER_TEMP/reviewed-sentry"
-          rm -rf sdk-review
       - name: Install pinned Anvil
         uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1
         with:
@@ -121,25 +105,6 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           cache: npm
-
-      - name: Checkout reviewed Sentry SDK
-        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
-        uses: actions/checkout@v4
-        with:
-          repository: sidhujag/sysweb3
-          ref: 131f95348faae6373b087d3b2ae1bf2bea57eed8
-          path: sdk-review
-          persist-credentials: false
-
-      - name: Cache reviewed Sentry SDK
-        if: github.head_ref == 'codex/p2mr-sentry-authorities' || github.ref == 'refs/heads/codex/p2mr-sentry-authorities'
-        run: |
-          npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
-          npm --prefix sdk-review/packages/sysweb3-sentry run build
-          mkdir -p "$RUNNER_TEMP/reviewed-sentry"
-          (cd sdk-review/packages/sysweb3-sentry && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/reviewed-sentry")
-          node scripts/cache-reviewed-sentry-sdk.cjs "$RUNNER_TEMP/reviewed-sentry"
-          rm -rf sdk-review
 
       - name: Install
         run: npm ci

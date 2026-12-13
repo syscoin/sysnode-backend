@@ -585,7 +585,9 @@ for (const releaseNetwork of ['regtest', 'testnet', 'mainnet']) test(
   f.deployment.p2mr = { ...next };
   const flags = await adapter.capabilities();
   assert.equal(flags.shrincsPaymentActive, true);
-  assert.ok(flags.schemes.includes('shrincs-sha256'));
+  const publicNetwork = releaseNetwork !== 'regtest';
+  assert.equal(flags.schemes.includes('shrincs-sha256'), publicNetwork);
+  assert.equal(flags.allowShrincsOwner, publicNetwork);
   assert.equal(Object.hasOwn(flags, 'shrincsPaymentStatus'), false);
   const context = await adapter.context(releaseNetwork, undefined, { address: body.changes.collateralAddress, vout: 0 });
   assert.equal(Object.hasOwn(context, 'shrincsPaymentStatus'), false);
@@ -596,6 +598,16 @@ for (const releaseNetwork of ['regtest', 'testnet', 'mainnet']) test(
   assert.deepEqual(tx.inputs.map(input => input.txid), [principal.getId()]);
   assert.ok(tx.outputs.some(o => o.scriptHex === '5220' + 'd3'.repeat(32)));
   assert.equal(prepared.usesShrincsFunding, true);
+  const changes = { ...body.changes, ownerLeafVersion: 0xc6 };
+  if (publicNetwork) {
+    const root = sdk.sentryP2MRRoot(genesisHash, 'owner', '41'.repeat(48), 0xc6);
+    changes.ownerAddress = sdk.sentryP2MRAddress(root, network.bech32);
+    const owner = await adapter.prepare({ ...body, changes });
+    assert.equal(owner.usesShrincsOwner, true);
+    assert.equal(sdk.inspectSentryManagementOperation(owner.request).requiresShrincsOwner, true);
+  } else {
+    await assert.rejects(adapter.prepare({ ...body, changes }), { code: 'operation_not_supported' });
+  }
   const priced = bitcoinjs.Transaction.fromHex(prepared.request.transactionHex);
   priced.setWitness(0, [Buffer.alloc(5777), Buffer.alloc(48), Buffer.alloc(68), Buffer.alloc(33)]);
   const actualFee = 1200000n - priced.outs.reduce((sum, output) => sum + output.value, 0n);
@@ -614,24 +626,47 @@ for (const releaseNetwork of ['regtest', 'testnet', 'mainnet']) test(
     txid: bitcoinjs.Transaction.fromHex(prepared.request.transactionHex).getId() }), { code: 'operation_not_supported' });
 });
 
+for (const releaseNetwork of ['mainnet', 'testnet']) test(`${releaseNetwork} SHRINCS owner enrollment refreshes the profile at authorization`, async () => {
+  const f = await fixture('pq-v4', { preparationActive: true, pqOwner: false, releaseNetwork });
+  const main = releaseNetwork === 'mainnet';
+  f.deployment.shrincsOwnerActive = true;
+  f.deployment.p2mr = { genesisHash: f.genesisHash, nextBlockHeight: 11, preparationActive: true, shrincsPaymentActive: true,
+    paymentSignatureSuite: 'shrincs-sha256-v1', shrincsOwnerActive: true };
+  const root = sdk.sentryP2MRRoot(f.genesisHash, 'owner', '42'.repeat(48), 0xc6);
+  const ownerAddress = sdk.sentryP2MRAddress(root, f.fundingClient.network.bech32);
+  const prepared = await f.adapter.prepare({ operation: 'updateRegistrar', network: releaseNetwork, proTxHash: PROTX,
+    xpub: (main ? 'zpub' : 'vpub') + '12345678901234567890', changeAddress: f.payment.address,
+    changes: { ownerAddress, nextOwnerLeafVersion: 0xc6 } });
+  assert.equal(prepared.usesShrincsOwner, true);
+  const context = { ...await f.adapter.context(releaseNetwork, PROTX), registeredCollateralTransactionHex: f.priorCollateral.toHex(),
+    previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
+  assert.equal(Object.hasOwn(context, 'shrincsOwnerReleaseProfile'), false);
+  const profile = sdk.readShrincsOwnerReleaseProfile(main ? 57 : 5700, await f.rpcCall('getblockchaininfo'));
+  const signed = await sdk.signSentryManagementOperation(prepared.request, { ...context, shrincsOwnerReleaseProfile: profile }, f.owner);
+  const row = { network: releaseNetwork, protx_hash: PROTX, prepared };
+  await f.adapter.authorize(row, signed);
+  f.deployment.p2mr.shrincsOwnerActive = false;
+  await assert.rejects(f.adapter.authorize(row, signed), { code: 'operation_not_supported' });
+});
+
 test('management recognizes the owner type and suite emitted by Core', async () => {
-  const f = await fixture('pq-v4', { preparationActive: true, privateChain: true });
+  const f = await fixture('pq-v4', { preparationActive: true, releaseNetwork: 'testnet' });
   const root = sdk.sentryP2MRRoot(f.genesisHash, 'owner', '41'.repeat(48), 0xc6);
   let suite = 'shrincs-sha256';
   const rpc = async (method, args) => {
     const reply = await f.rpcCall(method, args);
     if (method === 'protx_info') Object.assign(reply.state, {
       ownerKeyType: 'shrincs-sha256', pqOwnerSuite: suite, pqOwnerCommitment: root,
-      ownerAddress: sdk.sentryP2MRAddress(root, 'bcrt'),
+      ownerAddress: sdk.sentryP2MRAddress(root, 'tsys'),
     });
     return reply;
   };
-  const adapter = createSentryAdapter({ rpcCall: rpc, network: 'regtest', genesisHash: f.genesisHash, sdk, fundingClient: f.fundingClient });
-  const context = await adapter.context('regtest', PROTX);
+  const adapter = createSentryAdapter({ rpcCall: rpc, network: 'testnet', genesisHash: f.genesisHash, sdk, fundingClient: f.fundingClient });
+  const context = await adapter.context('testnet', PROTX);
   assert.equal(context.node.pqOwnerRecord.leafVersion, 0xc6);
   assert.equal(context.node.pqOwnerRecord.commitment, root);
   suite = 'slh-shake-128s';
-  await assert.rejects(adapter.context('regtest', PROTX), { code: 'invalid_authority_record' });
+  await assert.rejects(adapter.context('testnet', PROTX), { code: 'invalid_authority_record' });
 });
 
 
