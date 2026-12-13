@@ -413,10 +413,10 @@ uses one explicitly selected receive outpoint with enough SYS for collateral
 and fees. Pali checks the fresh change output against its local reservation.
 Only the selected receive address and change address are needed for this flow.
 
-The Sentry SDK archive under `vendor/` is built from commit
-`f8630ec7f51db5d17d08b82e33c8ab1065634ca7` in `sidhujag/sysweb3`.
-The lockfile pins its SHA-512 integrity. CI rebuilds the package from that
-revision and compares it byte for byte with the vendored archive.
+Install the published `@sidhujag/sysweb3-sentry` package with `npm ci`.
+Publish the SDK release before merging this application. Only prepublication
+CI builds the reviewed candidate and checks it against the npm lockfile.
+
 For public SHRINCS owners the adapter derives the SDK profile from the
 configured Core node at preparation and again when reviewing the signed
 transaction. Fee support alone does not enable owner operations.

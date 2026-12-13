@@ -32,24 +32,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Checkout reviewed Sentry SDK
+      # Only this prepublication branch needs the same release build as Pali.
+      - &sdk-source
+        name: Check out the reviewed Sentry SDK
+        if: &prepublish (github.head_ref || github.ref_name) == 'codex/p2mr-sentry-authorities'
         uses: actions/checkout@v4
         with:
           repository: sidhujag/sysweb3
           ref: f8630ec7f51db5d17d08b82e33c8ab1065634ca7
           path: sdk-review
           persist-credentials: false
-
-      - uses: actions/setup-node@v4
+      - &sdk-runtime
+        if: *prepublish
+        uses: actions/setup-node@v4
         with:
           node-version-file: sdk-review/.nvmrc
-
-      - name: Reproduce the vendored Sentry SDK with its release toolchain
+      - &sdk-artifact
+        name: Cache the locked npm package for prepublication tests
+        if: *prepublish
         run: |
           npm --prefix sdk-review/packages/sysweb3-sentry ci --ignore-scripts --include=dev
           npm --prefix sdk-review/packages/sysweb3-sentry run build
           archive=$(cd sdk-review/packages/sysweb3-sentry && npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP")
-          cmp "$RUNNER_TEMP/$archive" "vendor/$archive"
+          expected=$(node -p "require('./package-lock.json').packages['node_modules/@sidhujag/sysweb3-sentry'].integrity")
+          test "$expected" = "sha512-$(openssl dgst -sha512 -binary "$RUNNER_TEMP/$archive" | openssl base64 -A)"
+          npm cache add "$RUNNER_TEMP/$archive"
           rm -rf sdk-review
 
       - name: Set up Node ${{ matrix.node }}
@@ -79,6 +86,9 @@ jobs:
       NODE_ENV: test
     steps:
       - uses: actions/checkout@v4
+      - *sdk-source
+      - *sdk-runtime
+      - *sdk-artifact
       - uses: actions/setup-node@v4
         with:
           node-version-file: '.nvmrc'
@@ -100,6 +110,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - *sdk-source
+      - *sdk-runtime
+      - *sdk-artifact
       - name: Set up Node 26.13.1
         uses: actions/setup-node@v4
         with:
