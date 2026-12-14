@@ -58,6 +58,8 @@ function createRecoveryRouter({
         'already_subscribed',
         'subscription_limit',
         'too_many_challenges',
+        'unsupported_account',
+        'not_found',
       ]);
       if (expected.has(err.message))
         return res.status(err.status || 400).json({ error: err.message });
@@ -65,6 +67,83 @@ function createRecoveryRouter({
         return res.status(503).json({ error: 'server_misconfigured' });
       return res.status(503).json({ error: 'monitor_unavailable' });
     });
+  // Session and email can change during the wallet RPC round trip.
+  function stillCurrent(req) {
+    const currentUser = users.findById(req.user.id);
+    const currentSession = sessions.verify(req.sessionToken);
+    return (
+      currentUser?.emailVerified &&
+      currentUser.email === req.user.email &&
+      currentSession?.id === req.session.id &&
+      currentSession.userId === req.user.id
+    );
+  }
+  function stepUp(req, res, input) {
+    if (!users.verifyAuth(req.user.email, input.oldAuthHash))
+      return void res.status(401).json({ error: 'invalid_credentials' });
+    if (totp.status(req.user.id).enabled) {
+      if (!input.code)
+        return void res.status(400).json({ error: 'totp_required' });
+      try {
+        totp.verifyUserCode(req.user.id, input.code);
+      } catch {
+        return void res.status(400).json({ error: 'invalid_totp_code' });
+      }
+    }
+
+    return true;
+  }
+
+  const Watch = z
+    .object({ account: Address, label: Subscribe.shape.label })
+    .strict();
+  router.get(
+    '/guardian',
+    wrap((req, res) => {
+      return res.json(monitor.guardian.read(req.user.id));
+    })
+  );
+  router.post(
+    '/guardian',
+    csrfMw.require,
+    limiter,
+    wrap(async (req, res) => {
+      const parsed = Watch.safeParse(req.body);
+      if (!parsed.success)
+        return res.status(400).json({ error: 'invalid_body' });
+      let account;
+      try {
+        account = getAddress(parsed.data.account).toLowerCase();
+      } catch {
+        return res.status(400).json({ error: 'invalid_body' });
+      }
+      if (!monitor.guardian.rpc)
+        return res.status(503).json({ error: 'monitor_unavailable' });
+      const snapshot = await monitor.guardian.rpc.enroll(account);
+      if (!stillCurrent(req))
+        return res.status(401).json({ error: 'unauthorized' });
+      monitor.guardian.add(req.user.id, account, parsed.data.label, snapshot);
+      return res.json({ ok: true });
+    })
+  );
+  router.post(
+    '/guardian/:id/disable',
+    csrfMw.require,
+    limiter,
+    wrap((req, res) => {
+      const parsed = Disable.safeParse(req.body);
+      const id = Number(req.params.id);
+      if (
+        !parsed.success ||
+        !/^[1-9]\d*$/.test(req.params.id) ||
+        !Number.isSafeInteger(id)
+      )
+        return res.status(400).json({ error: 'invalid_body' });
+      if (!stepUp(req, res, parsed.data)) return;
+      monitor.guardian.disable(req.user.id, id);
+      return res.json({ ok: true });
+    })
+  );
   const wire = (sub) => ({
     id: sub.id,
     chainId: sub.chain_id,
@@ -186,18 +265,7 @@ function createRecoveryRouter({
         ))
       )
         throw new Error('invalid_signature');
-      // Recheck after RPC awaits: a password/email change, deletion or an expired
-      // session must not enable alerts from a stale proof verification request.
-      const currentUser = users.findById(req.user.id);
-      const currentSession = sessions.verify(req.sessionToken);
-      if (
-        !currentUser ||
-        !currentUser.emailVerified ||
-        currentUser.email !== req.user.email ||
-        !currentSession ||
-        currentSession.id !== req.session.id ||
-        currentSession.userId !== req.user.id
-      )
+      if (!stillCurrent(req))
         return res.status(401).json({ error: 'unauthorized' });
       let sub;
       repo.atomic(() => {
@@ -235,17 +303,7 @@ function createRecoveryRouter({
       const sub = repo.getSubscription(Number(req.params.id));
       if (!sub || sub.user_id !== req.user.id || !sub.enabled)
         return res.status(404).json({ error: 'not_found' });
-      if (!users.verifyAuth(req.user.email, parsed.data.oldAuthHash))
-        return res.status(401).json({ error: 'invalid_credentials' });
-      if (totp.status(req.user.id).enabled) {
-        if (!parsed.data.code)
-          return res.status(400).json({ error: 'totp_required' });
-        try {
-          totp.verifyUserCode(req.user.id, parsed.data.code);
-        } catch {
-          return res.status(400).json({ error: 'invalid_totp_code' });
-        }
-      }
+      if (!stepUp(req, res, parsed.data)) return;
       repo.atomic(() => {
         repo.disable(sub.id);
         repo.queue(sub.id, `${sub.id}:disabled:${now()}`, 'disabled', null);

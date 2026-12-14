@@ -7,7 +7,7 @@ const OP = '0x' + 'ab'.repeat(32);
 const HASH = '0x' + 'cd'.repeat(32);
 const AUTH = 'a'.repeat(64);
 const { createTotpRepo, generateTotpCode } = require('../lib/totp');
-function setup({ pending = false } = {}) {
+function setup({ pending = false, guardianRpc } = {}) {
   let time = 1800000000000;
   const snapshot = {
     block: { number: 10, hash: HASH, timestamp: time / 1000 },
@@ -36,7 +36,11 @@ function setup({ pending = false } = {}) {
     testnet: true,
     rpc,
   };
-  const app = buildTestApp({ now: () => time, recoveryChains: [chain] });
+  const app = buildTestApp({
+    now: () => time,
+    recoveryChains: [chain],
+    guardianRpc,
+  });
   const user = app.users.create({ email: 'owner@example.com', authHash: AUTH });
   app.users.markEmailVerified(user.id);
   const token = app.sessions.issue(user.id).token;
@@ -287,3 +291,115 @@ test('removal requires the configured TOTP as well as the password', async () =>
 });
 
 module.exports = { setup, ACCOUNT, OP, HASH };
+
+const guardianUrl = '/api/recovery/guardian';
+function setupGuardian() {
+  const guardianRpc = {
+    genesis: HASH,
+    enroll: jest.fn(async () => ({
+      block: { height: 5, hash: HASH },
+      event: {
+        kind: 'queued',
+        request: OP,
+        readyAt: 1800000020,
+        observedAt: 1800000000,
+        txHash: null,
+      },
+    })),
+    head: async () => ({ height: 5, hash: HASH, timestamp: 1800000000 }),
+  };
+  return { ...setup({ guardianRpc }), guardianRpc };
+}
+
+test('Guardian stays disabled without a pinned node and never accepts a URL from the watch form', async () => {
+  const f = setup();
+  const body = { account: ACCOUNT };
+  expect((await f.call('get', guardianUrl)).body).toEqual({
+    chainId: 5757,
+    enabled: false,
+    watches: [],
+  });
+  await f
+    .call('post', guardianUrl)
+    .send({ ...body, rpcUrl: 'http://localhost' })
+    .expect(400);
+  await f.call('post', guardianUrl).send(body).expect(503);
+  f.db.close();
+});
+
+test('a watch needs verified email and CSRF, never a signing prompt; revocation during enrollment cancels it', async () => {
+  const f = setupGuardian();
+  await request(f.app).get(guardianUrl).expect(401);
+  const other = f.users.create({ email: 'other@example.org', authHash: AUTH });
+  const otherToken = f.sessions.issue(other.id).token;
+  await request(f.app)
+    .post(guardianUrl)
+    .set('Cookie', `sid=${otherToken}; csrf=testcsrf`)
+    .set('X-CSRF-Token', 'testcsrf')
+    .send({ account: ACCOUNT })
+    .expect(403, { error: 'email_not_verified' });
+  const token = f.sessions.issue(f.user.id).token;
+  await request(f.app)
+    .post(guardianUrl)
+    .set('Cookie', `sid=${token}`)
+    .send({ account: ACCOUNT })
+    .expect(403);
+  expect(f.guardianRpc.enroll).not.toHaveBeenCalled();
+  f.guardianRpc.enroll.mockImplementationOnce(async () => {
+    f.sessions.revokeAllForUser(f.user.id);
+    return { block: { height: 5, hash: HASH } };
+  });
+  await f.call('post', guardianUrl).send({ account: ACCOUNT }).expect(401);
+  expect(f.recoveryMonitor.guardian.read(f.user.id).watches).toEqual([]);
+  f.db.close();
+});
+
+test('a deployed account includes its outstanding request; removal is scoped, authenticated and cascades', async () => {
+  const f = setupGuardian();
+  const body = { account: ACCOUNT, label: '<vault>' };
+  await f.call('post', guardianUrl).send(body).expect(200);
+  await f
+    .call('post', guardianUrl)
+    .send(body)
+    .expect(400, { error: 'already_subscribed' });
+  await f.recoveryMonitor.guardian.tick();
+  const { watches } = (await f.call('get', guardianUrl)).body;
+  expect(watches).toEqual([
+    expect.objectContaining({
+      id: 1,
+      account: ACCOUNT,
+      status: 'active',
+      lastBlock: 5,
+      latest: expect.objectContaining({
+        kind: 'queued',
+        request: OP,
+        readyAt: 1800000020,
+      }),
+    }),
+  ]);
+  const m = f.mailer.outbox.at(-1);
+  expect(m.to).toBe(f.user.email);
+  expect(m.text).toContain(OP);
+  expect(m.html).toContain('&lt;vault&gt;');
+  expect(m.html).not.toContain('<vault>');
+  const disable = guardianUrl + '/1/disable';
+  const other = f.users.create({ email: 'other@example.org', authHash: AUTH });
+  f.users.markEmailVerified(other.id);
+  const token = f.sessions.issue(other.id).token;
+  await request(f.app)
+    .post(disable)
+    .set('Cookie', `sid=${token}; csrf=testcsrf`)
+    .set('X-CSRF-Token', 'testcsrf')
+    .send({ oldAuthHash: AUTH })
+    .expect(404);
+  await f
+    .call('post', disable)
+    .send({ oldAuthHash: 'b'.repeat(64) })
+    .expect(401);
+  await f.call('post', disable).send({ oldAuthHash: AUTH }).expect(200);
+  expect((await f.call('get', guardianUrl)).body.watches).toEqual([]);
+  expect(f.db.prepare('SELECT count(*) n FROM guardian_alerts').get().n).toBe(
+    0
+  );
+  f.db.close();
+});

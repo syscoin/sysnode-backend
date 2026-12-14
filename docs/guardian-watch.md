@@ -1,0 +1,24 @@
+# Guardian watch for zkSYS
+
+A signed-in Sysnode user with a verified email can watch a deployed Pali Frame address on chain 5757. This connects a public address to that email. Anyone can observe the same events. A watch gives no account authority, sends no transaction and cannot cancel a payment. Disabling it requires the Sysnode password and the configured second factor.
+
+The Account page shows the last observed event, the last block scanned and whether monitoring is current. Compare the **full request ID** and payment details inside Pali. An approval can survive failed execution. A queued request never pays the recipient by itself. If the request is unfamiliar, open Pali directly to check it. Email is best effort and a block can change.
+
+## Operator setup
+
+The default is off. Enable only after matching the deployment and the Server block and receipt APIs against the qualified release. Set both of the following in the service environment.
+
+- `GUARDIAN_RPC_URL` points at a trusted HTTPS zkSYS node or a local loopback endpoint.
+- `GUARDIAN_GENESIS_HASH` is the approved 32-byte genesis block hash including `0x`. Obtain it independently of the RPC endpoint.
+
+No deployment or public genesis is selected here. The legacy recovery registry is independent. An existing watch remains bound to its genesis when configuration changes.
+
+## Operation
+
+A five-second poll reads one head for all watches. With no watches it reads nothing. Only enrollment reads individual account code and state. It checks the proxy and implementation, and includes any current freeze or unexpired request. It does not import historical activity.
+
+The scanner checks block continuity, skips negative derived log blooms and reads candidate receipts by block hash. A missing or zero bloom on a nonempty block requires receipt reads. It relies on the paired Server to return complete canonical headers and receipts, including the surviving Frame logs. Never point this service at an endpoint that synthesizes or drops logs. A filter notification alone cannot establish completeness.
+
+One indexed SQLite join matches the emitting account to all watches. The cursor and email queue commit together. A restart resumes at the durable cursor. Unavailable or inconsistent reads pause advancement and mark monitoring degraded. A confirmed replacement withdraws orphaned alerts, queues a correction if a send was attempted, then processes the replacement. The finalized checkpoint bounds automatic rewind. A conflicting finalized block requires operator review.
+
+Mail failures retry with a stable Message-ID. A crash after SMTP acceptance can cause repeat mail. Stopping a watch deletes its pending alerts and local history. An email already handed to SMTP cannot be recalled. Monitor `guardian_scan_failed` and `guardian_delivery_failed` alongside node and mail health.

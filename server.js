@@ -206,6 +206,7 @@ const recoveryMonitor = createRecoveryMonitor({
   repository: services.recoveryRepository,
   users: services.users,
   chains: configuredRecoveryChains(),
+  guardianRpc: require('./lib/guardianRpc').configuredGuardianRpc(),
   mailer,
   log: (event, details) => console.warn(`[recovery] ${event}`, details),
 });

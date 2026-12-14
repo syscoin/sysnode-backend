@@ -28,7 +28,7 @@ Authenticated routes (cookie + CSRF, same-site):
 - `/vault` — encrypted per-user blob (notification prefs, proposal drafts; one row per user, conditional GET/PUT with ETag)
 - `/gov/*` — masternode lookup, vote relay, vote receipts (`/gov/mns/lookup`, `/gov/vote`, `/gov/receipts`, …)
 - `/gov/proposals/*` — governance proposal wizard, submissions, collateral PSBT
-- `/api/recovery/*` — enrollment and monitoring for [Smart Account recovery alerts](docs/recovery-alerts.md)
+- `/api/recovery/*` — [Guardian watch on zkSYS](docs/guardian-watch.md) and [legacy recovery alerts](docs/recovery-alerts.md)
 
 ## Requirements
 
