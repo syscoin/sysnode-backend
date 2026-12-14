@@ -515,8 +515,10 @@ registration keeps the funded outpoint and collateral height.
 
 To spend a chosen P2MR payment into new collateral, send `fundingOutpoint`,
 `changes.collateralAddress` and `changes.collateralKeyCommitment`. Select
-the funding P2MR account in Pali. Its address identifies the funding
-coins and receives change. Additional coins from that account cover fees.
+the P2MR fee account in Pali. For a native HD account (`p2mr-hd-v1`), the
+selected output must cover collateral and fees. Pali reserves a distinct
+change address. For an imported fixed address, other coins at that address
+can cover fees and any change returns to the same address.
 The new collateral starts aging in the registration block.
 
 A wallet can also let coin selection fund the new output. Supply
