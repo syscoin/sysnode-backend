@@ -15,7 +15,7 @@ No deployment or public genesis is selected here. The legacy recovery registry i
 
 ## Operation
 
-A five-second poll reads one head for all watches. With no watches it reads nothing. Only enrollment reads individual account code and state. It checks the proxy and implementation, and includes any current freeze or unexpired request. It does not import historical activity.
+A five-second poll reads one head for all watches. With no watches it reads nothing. Enrollment checks the proxy, implementation and account state at a canonical block hash. If that block is replaced, the scanner repeats the check once per affected address at the replacement height before advancing. This preserves an existing freeze or unexpired request without polling individual accounts or importing historical activity. If a fork removes the deployment itself, there is no active request at that height. The existing watch still listens for future activity at that address. New enrollments require a deployed proxy.
 
 The scanner checks block continuity, skips negative derived log blooms and reads candidate receipts by block hash. A missing or zero bloom on a nonempty block requires receipt reads. It relies on the paired Server to return complete canonical headers and receipts, including the surviving Frame logs. Never point this service at an endpoint that synthesizes or drops logs. A filter notification alone cannot establish completeness.
 
