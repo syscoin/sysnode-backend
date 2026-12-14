@@ -1,4 +1,5 @@
 const request = require('supertest');
+const { createHash } = require('crypto');
 const { buildTestApp } = require('./helpers/buildTestApp');
 const { ZERO_HASH } = require('../lib/recoveryRpc');
 
@@ -44,11 +45,14 @@ function setup({ pending = false, guardianRpc } = {}) {
   const user = app.users.create({ email: 'owner@example.com', authHash: AUTH });
   app.users.markEmailVerified(user.id);
   const token = app.sessions.issue(user.id).token;
-  const call = (method, path) =>
-    request(app.app)
+  const call = (method, path) => {
+    const req = request(app.app)
       [method](path)
       .set('Cookie', `sid=${token}; csrf=testcsrf`)
       .set('X-CSRF-Token', 'testcsrf');
+    if (path.startsWith(guardianUrl)) req.set(accountHeader, scope(user));
+    return req;
+  };
   const challenge = () =>
     call('post', '/recovery/challenges').send({
       chainId: 57057,
@@ -293,6 +297,9 @@ test('removal requires the configured TOTP as well as the password', async () =>
 module.exports = { setup, ACCOUNT, OP, HASH };
 
 const guardianUrl = '/api/recovery/guardian';
+const accountHeader = 'X-Sysnode-Account';
+const scope = ({ id, email }) =>
+  createHash('sha256').update(JSON.stringify([id, email])).digest('hex');
 function setupGuardian() {
   const guardianRpc = {
     genesis: HASH,
@@ -354,6 +361,36 @@ test('a watch needs verified email and CSRF, never a signing prompt; revocation 
   f.db.close();
 });
 
+test('Guardian requests require the displayed account before reads, RPC and step-up', async () => {
+  const f = setupGuardian();
+  const other = f.users.create({ email: 'other@example.org', authHash: AUTH });
+  f.users.markEmailVerified(other.id);
+  const read = jest.spyOn(f.recoveryMonitor.guardian, 'read');
+  const stepUp = jest.spyOn(f.users, 'verifyAuth');
+  try {
+    for (const expected of [null, scope(other), scope({ ...f.user, email: other.email })]) {
+      const call = (method, path) => {
+        const req = f.call(method, path);
+        return expected ? req.set(accountHeader, expected) : req.unset(accountHeader);
+      };
+      const conflict = { error: 'session_changed' };
+      await call('get', guardianUrl).expect(409, conflict);
+      await call('post', guardianUrl)
+        .send({ account: ACCOUNT })
+        .expect(409, conflict);
+      await call('post', guardianUrl + '/1/disable')
+        .send({ oldAuthHash: AUTH })
+        .expect(409, conflict);
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(f.guardianRpc.enroll).not.toHaveBeenCalled();
+    expect(stepUp).not.toHaveBeenCalled();
+    await f.call('get', guardianUrl).expect('Cache-Control', 'no-store').expect(200);
+  } finally {
+    f.db.close();
+  }
+});
+
 test('a deployed account includes its outstanding request; removal is scoped, authenticated and cascades', async () => {
   const f = setupGuardian();
   const body = { account: ACCOUNT, label: '<vault>' };
@@ -388,6 +425,7 @@ test('a deployed account includes its outstanding request; removal is scoped, au
   const token = f.sessions.issue(other.id).token;
   await request(f.app)
     .post(disable)
+    .set(accountHeader, scope(other))
     .set('Cookie', `sid=${token}; csrf=testcsrf`)
     .set('X-CSRF-Token', 'testcsrf')
     .send({ oldAuthHash: AUTH })

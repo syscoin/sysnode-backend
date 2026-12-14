@@ -2,9 +2,15 @@
 
 A signed-in Sysnode user with a verified email can watch a deployed Pali Frame address on chain 5757. This connects a public address to that email. Anyone can observe the same events. A watch gives no account authority, sends no transaction and cannot cancel a payment. Disabling it requires the Sysnode password and the configured second factor.
 
-The Account page shows the last observed event, the last block scanned and whether monitoring is current. Compare the **full request ID** and payment details inside Pali. An approval can survive failed execution. A queued request never pays the recipient by itself. If the request is unfamiliar, open Pali directly to check it. Email is best effort and a block can change.
+The Account page shows the last observed event, the last block scanned and whether monitoring is current. Compare the **full request ID** and action details inside Pali. An approval can survive failed execution. A queued request never pays the recipient by itself. If the request is unfamiliar, open Pali directly to check it. Email is best effort and a block can change.
+
+Replacing the guardian on a frozen account can trigger both an approval alert and a settings alert for the same transaction. A cancellation identifies the original queued request. A recovery deadline applies to the recovery proposal. Freeze alerts omit the separate guardian replacement time.
 
 ## Operator setup
+
+Use the manual deployment procedure for the first rollout of `003_guardian_watch.sql`. The automated host deploy rejects schema changes. Stop writes, make a consistent SQLite backup and rehearse startup with a copy. The backend runs pending migrations when it opens the database. Verify `003_guardian_watch.sql` appears in `schema_migrations` and the database passes `PRAGMA quick_check` before restoring traffic. To roll back before reopening, restore the matching backend and database together.
+
+Deploy the backend before the dashboard. Guardian requests identify the account shown in the tab. A stale tab must reload the current account before changing a watch. No watch changes are retried automatically.
 
 The default is off. Enable only after matching the deployment and the Server block and receipt APIs against the qualified release. Set both of the following in the service environment.
 

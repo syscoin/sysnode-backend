@@ -94,18 +94,32 @@ function createRecoveryRouter({
     return true;
   }
 
+  // A shared cookie may already belong to a different tab's signed-in user.
+  // This is a precondition only. The authenticated session still owns the watch.
+  function guardianAccount(req, res, next) {
+    const account = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([req.user.id, req.user.email]))
+      .digest('hex');
+    if (req.get('X-Sysnode-Account') !== account)
+      return res.status(409).json({ error: 'session_changed' });
+    next();
+  }
   const Watch = z
     .object({ account: Address, label: Subscribe.shape.label })
     .strict();
   router.get(
     '/guardian',
+    guardianAccount,
     wrap((req, res) => {
+      res.set('Cache-Control', 'no-store');
       return res.json(monitor.guardian.read(req.user.id));
     })
   );
   router.post(
     '/guardian',
     csrfMw.require,
+    guardianAccount,
     limiter,
     wrap(async (req, res) => {
       const parsed = Watch.safeParse(req.body);
@@ -129,6 +143,7 @@ function createRecoveryRouter({
   router.post(
     '/guardian/:id/disable',
     csrfMw.require,
+    guardianAccount,
     limiter,
     wrap((req, res) => {
       const parsed = Disable.safeParse(req.body);
