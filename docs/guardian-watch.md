@@ -4,7 +4,9 @@ A signed-in Sysnode user with a verified email can watch a deployed Pali Frame a
 
 The Account page shows the last observed event, the last block scanned and whether monitoring is current. Compare the **full request ID** and action details inside Pali. An approval can survive failed execution. A queued request never pays the recipient by itself. If the request is unfamiliar, open Pali directly to check it. Email is best effort and a block can change.
 
-Replacing the guardian on a frozen account can trigger both an approval alert and a settings alert for the same transaction. A cancellation identifies the original queued request. Guardian removal can follow a freeze alone or a declined recovery request. Recovery timing depends on the approval policy. Open Pali → Guardian to check the current request, timing and available actions.
+**Start recovery** requests new keys. Spending continues under the existing rules unless a guardian separately freezes a Protected account. A freeze clears the payment queue and lasts up to seven days. It does not renew automatically. A freeze alert records the observation and its scheduled end. It cannot tell you whether the freeze is still active.
+
+The recovery window opens after the spending delay, if any, plus the recovery delay. If approval is required, one spending key must approve during that window. Approval completes recovery in the same transaction, so Sysnode sends one completion alert. Otherwise the guardian can complete recovery during that window. Nothing happens automatically at the opening time. Check **Pali → Guardian** for the current request, expiry and actions. A decline removes the guardian. A payment approval is separate.
 
 ## Operator setup
 
@@ -21,7 +23,7 @@ No deployment or public genesis is selected here. The legacy recovery registry i
 
 ## Operation
 
-A five-second poll reads one head for all watches. With no watches it reads nothing. Enrollment checks the proxy, implementation and account state at a canonical block hash. If that block is replaced, the scanner repeats the check once per affected address at the replacement height before advancing. This preserves an existing freeze or unexpired request without polling individual accounts or importing historical activity. If a fork removes the deployment itself, there is no active request at that height. The existing watch still listens for future activity at that address. New enrollments require a deployed proxy.
+A five-second poll reads one head for all watches. With no watches it reads nothing. Enrollment checks the proxy, implementation and account state at a canonical block hash. When recovery is installed it verifies the module runtime and reads the proposal, expiry and spending-key requirement at that same block. A live proposal log carries only its opening time. The scanner never guesses the expiry or polls accounts for policy changes. If that block is replaced, the scanner repeats the check once per affected address at the replacement height before advancing. This preserves both an unexpired recovery request and a pending payment or active freeze without importing historical activity. If a fork removes the deployment itself, there is no active request at that height. The existing watch still listens for future activity at that address. New enrollments require a deployed proxy.
 
 The scanner checks block continuity, skips negative derived log blooms and reads candidate receipts by block hash. A missing or zero bloom on a nonempty block requires receipt reads. It relies on the paired Server to return complete canonical headers and receipts, including the surviving Frame logs. Never point this service at an endpoint that synthesizes or drops logs. A filter notification alone cannot establish completeness.
 

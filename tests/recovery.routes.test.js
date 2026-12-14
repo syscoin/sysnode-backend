@@ -305,13 +305,13 @@ function setupGuardian() {
     genesis: HASH,
     enroll: jest.fn(async () => ({
       block: { height: 5, hash: HASH },
-      event: {
+      events: [{
         kind: 'queued',
         request: OP,
         readyAt: 1800000020,
         observedAt: 1800000000,
         txHash: null,
-      },
+      }],
     })),
     head: async () => ({ height: 5, hash: HASH, timestamp: 1800000000 }),
   };
