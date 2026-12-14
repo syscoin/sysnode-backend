@@ -4,7 +4,7 @@ A signed-in Sysnode user with a verified email can watch a deployed Pali Frame a
 
 The Account page shows the last observed event, the last block scanned and whether monitoring is current. Compare the **full request ID** and action details inside Pali. An approval can survive failed execution. A queued request never pays the recipient by itself. If the request is unfamiliar, open Pali directly to check it. Email is best effort and a block can change.
 
-Replacing the guardian on a frozen account can trigger both an approval alert and a settings alert for the same transaction. A cancellation identifies the original queued request. A recovery deadline applies to the recovery proposal. Freeze alerts omit the separate guardian replacement time.
+Replacing the guardian on a frozen account can trigger both an approval alert and a settings alert for the same transaction. A cancellation identifies the original queued request. Guardian removal can follow a freeze alone or a declined recovery request. Recovery timing depends on the approval policy. Open Pali → Guardian to check the current request, timing and available actions.
 
 ## Operator setup
 
