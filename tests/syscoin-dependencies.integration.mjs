@@ -70,7 +70,7 @@ test('production collateral builder preserves exact OP_RETURN, non-RBF inputs an
   });
 });
 
-test('production collateral builder quotes the P2MR payment input at 2040 vbytes', async () => {
+test('production collateral builder quotes the P2MR payment input at 1533 vbytes', async () => {
   const address = bitcoinjs.address.toBech32(Buffer.alloc(32, 7), 2, network.bech32);
   const fees = [];
   for (const fundingAddress of [changeAddress, address]) {
@@ -84,7 +84,7 @@ test('production collateral builder quotes the P2MR payment input at 2040 vbytes
       fees.push(fee);
     });
   }
-  assert.equal(fees[1] - fees[0], (2040n - 68n) * 10n);
+  assert.equal(fees[1] - fees[0], (1533n - 68n) * 10n);
 });
 
 test('native send retains its recipient and reports the exact serialized input/output fee', async () => {

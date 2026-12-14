@@ -63,6 +63,14 @@ try {
   const keyAddress = (key) => bitcoinjs.payments.p2wpkh({ pubkey: Buffer.from(key.publicKey, 'hex'), network }).address;
   const initialOwner = await sdk.importSentryAuthorityKey('owner', 'secp256k1', '00'.repeat(31) + '08');
   const owner = keyAddress(initialOwner);
+  // Only this disconnected fixture imports its synthetic legacy owner for Core's later migration.
+  const ECPair = require('ecpair').ECPairFactory(require('@bitcoinerlab/secp256k1'));
+  const ownerWif = ECPair.fromPrivateKey(Buffer.from(initialOwner.secretKey, 'hex'), { network }).toWIF();
+  const desc = 'wpkh(' + ownerWif + ')';
+  const { checksum } = await rpc('getdescriptorinfo', [desc]);
+  const [imported] = await rpc('importdescriptors', [[{ desc: desc + '#' + checksum, timestamp: 'now' }]]);
+  assert.equal(imported.success, true);
+  assert.equal((await rpc('getaddressinfo', [owner])).ismine, true);
   const collateralAddress = await rpc('getnewaddress');
   const payout = await rpc('getnewaddress');
   const feeAddress = await address();
@@ -136,6 +144,17 @@ try {
   const externalCollateral = { txid: externalCollateralTxid, vout: collateralVout };
   const managementBody = { network: 'regtest', xpub: 'vpub-synthetic-regtest-fee-account', changeAddress: feeAddress, feeRate: 10 };
   const lifecycleManagement = createSentryManagement({ repository, adapter, now: () => now });
+  async function orphanConfirmed(txid) {
+    // Core reaccepts transactions from at most ten disconnected blocks. Orphan
+    // the confirmed transfer eleven blocks deep to leave it only in txindex.
+    const minedBlock = (await rpc('getrawtransaction', [txid, true])).blockhash;
+    await rpc('generatetoaddress', [10, mining]);
+    await rpc('invalidateblock', [minedBlock]);
+    const orphan = await rpc('getrawtransaction', [txid, true]);
+    assert.equal(orphan.blockhash, minedBlock);
+    assert.equal(orphan.confirmations, 0);
+    assert.equal((await rpc('getrawmempool')).includes(txid), false);
+  }
   async function completeManagement(body, authority) {
     const row = await lifecycleManagement.prepare(1, { ...managementBody, ...body });
     const prepared = row.prepared;
@@ -160,6 +179,15 @@ try {
     assert.equal(confirmed.proTxHash, expectedNode);
     assert.equal((await adapter.context('regtest', confirmed.proTxHash)).node.proTxHash, expectedNode);
     assert(await rpc('gettxout', [externalCollateral.txid, externalCollateral.vout, true]), 'Management must leave collateral unspent');
+    if (body.operation === 'updateRegistrar' && body.proTxHash === proTxHash) {
+      await orphanConfirmed(txid);
+      now += 30_000;
+      assert.equal((await lifecycleManagement.retry(1, row.id, {})).status, 'submitted');
+      assert((await rpc('getrawmempool')).includes(txid));
+      assert.equal(await rpc('getrawtransaction', [txid, false]), repository.read(row.id, 1).signed_hex);
+      await rpc('generatetoaddress', [1, await rpc('getnewaddress')]);
+      assert.equal((await lifecycleManagement.reconcile(1, row.id)).status, 'confirmed');
+    }
     managementLifecycle.push({ operation: body.operation, txid, proTxHash: confirmed.proTxHash });
     return txid;
   }
@@ -256,62 +284,38 @@ try {
   wallet = true;
   while (!(await rpc('mnsync', ['status'])).IsSynced) await rpc('mnsync', ['next']);
   assert.equal((await adapter.capabilities()).collateralRollover, true);
+  // The SDK does not authorize regtest owners. Exercise migration and transfer with Core's wallet.
+  assert.equal((await adapter.capabilities()).allowShrincsOwner, false);
+  const migrationFee = await rpc('getnewaddress', ['', 'p2mr']);
+  await rpc('sendtoaddress', [migrationFee, 1]);
+  await rpc('generatetoaddress', [1, mining]);
   const cold = await rpc('protx_generate_collateral_key');
-  const pqKey = await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '21'.repeat(48));
-  const pqOwner = await sdk.importSentryAuthorityKey('owner', pqKey.scheme, pqKey.secretKey);
-  const pqRoot = sdk.sentryP2MRRoot(genesisHash, 'owner', pqOwner.publicKey);
-  const pqVotingAddress = sdk.sentryP2MRAddress(sdk.sentryP2MRRoot(genesisHash, 'voting', '43'.repeat(32)), network.bech32);
-  const rollover = await lifecycleManagement.prepare(1, { ...managementBody, proTxHash, operation: 'updateRegistrar',
-    changes: { collateralAddress: cold.address, collateralKeyCommitment: cold.key_commitment, ownerAddress: sdk.sentryP2MRAddress(pqRoot, network.bech32), votingAddress: pqVotingAddress } });
-  const reviewContext = async (prepared, collateral) => {
-    const current = await adapter.context('regtest', proTxHash, collateral);
-    return { ...current,
-      registeredCollateralTransactionHex: await rpc('getrawtransaction', [current.node.collateralOutpoint.txid, false]),
-      previousTransactions: await Promise.all([...new Set(sdk.decodeSentryTransaction(prepared.request.transactionHex).inputs.map((i) => i.txid))].map((id) => rpc('getrawtransaction', [id, false]))),
-      maxFeeSatoshis: '1000000',
-    };
-  };
-  const confirm = async (row, approved) => {
-    const psbt = await lifecycleManagement.authorize(1, row.id, { authorization: approved });
-    const signed = await rpc('walletprocesspsbt', [psbt.psbt.psbt]);
-    assert.equal(signed.complete, true);
-    const result = await lifecycleManagement.submit(1, row.id, { signedPsbt: signed.psbt });
-    assert.equal(result.status, 'submitted');
-    await rpc('generatetoaddress', [1, mining]);
-    assert.equal((await lifecycleManagement.reconcile(1, row.id)).status, 'confirmed');
-    return result.txid;
-  };
-  const rolloverContext = await reviewContext(rollover.prepared, { address: cold.address });
-  const approved = await sdk.signSentryManagementOperation(rollover.prepared.request, rolloverContext, initialOwner);
-  const rolloverTxid = await confirm(rollover, approved);
+  const pqOwner = await rpc('protx_generate_owner_key');
+  const voter = await rpc('protx_generate_voting_key');
+  const root = address => sdk.sentryP2MRRootFromAddress(address, network.bech32);
+  const rolloverTxid = await rpc('protx_update_owner', [proTxHash, pqOwner, migrationFee, voter, cold.address]);
+  await rpc('generatetoaddress', [1, mining]);
   const migrated = await rpc('protx_info', [proTxHash]);
   assert.equal(migrated.collateralHash, rolloverTxid);
   assert.equal(migrated.state.registeredHeight, info.state.registeredHeight);
-  assert.equal(migrated.state.pqOwnerCommitment, pqRoot);
+  assert.equal(migrated.state.ownerKeyType, 'shrincs-sha256');
+  assert.equal(migrated.state.pqOwnerSuite, 'shrincs-sha256');
+  assert.equal(migrated.state.pqOwnerCommitment, root(pqOwner));
+  assert.equal(migrated.state.pqVotingCommitment, root(voter));
   assert.equal(migrated.state.legacyVotingAddress, owner);
-  const nextRoot = sdk.sentryP2MRRoot(genesisHash, 'owner', '67'.repeat(32));
-  const update = await lifecycleManagement.prepare(1, { ...managementBody, proTxHash, operation: 'updateRegistrar',
-    changes: { ownerAddress: sdk.sentryP2MRAddress(nextRoot, network.bech32) } });
-  const nextContext = await reviewContext(update.prepared);
-  const bound = sdk.bindSentryOwnerDraft(update.prepared.request, nextContext, {
-    pqOwnerOpening: pqOwner.publicKey, pqOwnerCommitment: nextRoot, pqOwnerDerivationNonce: '00'.repeat(32) });
-  const transferTxid = await confirm(update, await sdk.signSentryManagementOperation(bound, nextContext, pqOwner));
-  assert.equal((await rpc('protx_info', [proTxHash])).state.pqOwnerCommitment, nextRoot);
-  // Core reaccepts transactions from at most ten disconnected blocks. Orphan
-  // the confirmed transfer eleven blocks deep to leave it only in txindex.
-  const minedBlock = (await rpc('getrawtransaction', [transferTxid, true])).blockhash;
-  await rpc('generatetoaddress', [10, mining]);
-  await rpc('invalidateblock', [minedBlock]);
-  const orphan = await rpc('getrawtransaction', [transferTxid, true]);
-  assert.equal(orphan.blockhash, minedBlock);
-  assert.equal(orphan.confirmations, 0);
-  assert.equal((await rpc('getrawmempool')).includes(transferTxid), false);
-  now += 30_000;
-  assert.equal((await lifecycleManagement.retry(1, update.id, {})).status, 'submitted');
-  assert((await rpc('getrawmempool')).includes(transferTxid));
-  assert.equal(await rpc('getrawtransaction', [transferTxid, false]), repository.read(update.id, 1).signed_hex);
+  const nextOwner = await rpc('protx_generate_owner_key');
+  const transferTxid = await rpc('protx_update_owner', [proTxHash, nextOwner, migrationFee]);
+  const signed = await rpc('getrawtransaction', [transferTxid, false]);
+  await rpc('generatetoaddress', [1, mining]);
+  const current = async () => (await adapter.context('regtest', proTxHash)).node.pqOwnerRecord;
+  assert.equal((await current()).leafVersion, 0xc6);
+  assert.equal((await current()).commitment, root(nextOwner));
+  await orphanConfirmed(transferTxid);
+  assert.equal((await current()).commitment, root(pqOwner));
+  assert.equal(await rpc('sendrawtransaction', [signed]), transferTxid);
+  assert.equal(await rpc('getrawtransaction', [transferTxid, false]), signed);
   await rpc('generatetoaddress', [1, await rpc('getnewaddress')]);
-  assert.equal((await lifecycleManagement.reconcile(1, update.id)).status, 'confirmed');
+  assert.equal((await current()).commitment, root(nextOwner));
   console.log(JSON.stringify({ result: 'passed', scope: 'disconnected legacy and PQ preparation regtest', proTxHash, createdProTxHash,
     rolloverTxid, transferTxid, managementLifecycle, tamperedAddressRejection, observed, datadir }, null, 2));
 } finally {
