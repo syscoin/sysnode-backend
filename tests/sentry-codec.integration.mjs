@@ -315,6 +315,16 @@ test('ordinary funded registration proves the cold policy before signing the fee
   assert.equal(f.rpcCalls.filter(({ method }) => method === 'testmempoolaccept').length, admissionCalls);
 });
 
+test('registration readback matches Core’s empty service without accepting a later endpoint', async () => {
+  const f = await fixture('pq-v4', { enrolled: false });
+  const row = { network: 'testnet', txid: PROTX,
+    prepared: { request: { operation: 'register' }, finalFields: { service: '::' } } };
+  f.node.service = '[::]:0';
+  assert.deepEqual(await f.adapter.readback(row), { confirmed: true, matches: true });
+  f.node.service = '1.2.3.4:18369';
+  assert.deepEqual(await f.adapter.readback(row), { confirmed: true, matches: false });
+});
+
 test('pre-funded bound registration approves with the bootstrap owner and signs only fee inputs', async () => {
   const f = await fixture('pq-v4', { preparationActive: true });
   f.deployment.boundCollateralRegistration = true;
