@@ -7,7 +7,7 @@ const http = require('node:http');
 const { once } = require('node:events');
 const { gzipSync, deflateSync } = require('node:zlib');
 const express = require('express');
-const bodyParser = require('body-parser');
+const { parseNonSentryJson } = require('../../lib/sentryBodyLimits');
 const cookieParser = require('cookie-parser');
 const { openDatabase } = require('../../lib/db');
 const { createMailer } = require('../../lib/mailer');
@@ -22,7 +22,7 @@ let app;
 if (mode === 'production') {
   app = express();
   // server.js's production parser, followed by its actual auth route wiring.
-  app.use(bodyParser.json({ limit: '256kb' }));
+  app.use(parseNonSentryJson);
   app.use(cookieParser());
   mountAuthAndVault(app, { services: buildServices({ db, secureCookies: false }), mailer, disableRateLimit: true });
 } else if (mode === 'standalone') {
@@ -35,7 +35,7 @@ if (mode === 'production') {
 // schedules the final write from the real parser's completion callback, as in
 // the upstream GHSA regression, without intercepting uncaught exceptions.
 let afterParse = null;
-const parserLayer = app._router.stack.find((layer) => layer.name === 'jsonParser');
+const parserLayer = app._router.stack.find((layer) => layer.handle === parseNonSentryJson);
 assert(parserLayer, 'real JSON parser is mounted');
 const parser = parserLayer.handle;
 parserLayer.handle = (req, res, next) => parser(req, res, (error) => {
