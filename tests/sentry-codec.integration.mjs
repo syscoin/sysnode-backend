@@ -13,10 +13,42 @@ const { createSentryRouter } = require('../routes/sentry');
 const bitcoinjs = syscoinjs.utils.bitcoinjs;
 const network = syscoinjs.utils.syscoinNetworks.testnet;
 const ECPair = require('ecpair').ECPairFactory(require('@bitcoinerlab/secp256k1'));
-const GENESIS = '12'.repeat(32);
+const GENESIS = '0000066e1a6b9cfeac8295dce0cc8d9170690a74bc4878cf8a0b412554f5c222';
 const PROTX = '23'.repeat(32);
 
-async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n, collateralPublicKey, privateChain = false, releaseNetwork } = {}) {
+const ownerProfile = f => sdk.readShrincsOwnerReleaseProfile(5700, { chain: 'test', blocks: 10, p2mr: f.deployment.p2mr });
+const { SHRINCS_WORKER_BASE64 } = await import('@sidhujag/sysweb3-sentry/shrincs-worker-bytes');
+const worker = await WebAssembly.compile(Buffer.from(SHRINCS_WORKER_BASE64, 'base64'));
+
+// The wallet supplies an isolated signing worker. Backend verification always uses the SDK.
+async function withOwnerWorker(run) {
+  const { exports: wasm } = await WebAssembly.instantiate(worker);
+  try { return run(wasm, new Uint8Array(wasm.memory.buffer)); }
+  finally { new Uint8Array(wasm.memory.buffer).fill(0); }
+}
+const ownerCrypto = {
+  derivePublicKey: seed => withOwnerWorker((wasm, memory) => {
+    memory.set(seed, wasm.seed_address());
+    assert.equal(wasm.run_payment(0, 2), 1);
+    return new Uint8Array(wasm.memory.buffer).slice(wasm.public_address(), wasm.public_address() + 48);
+  }),
+  sign: (seed, digest, domain) => withOwnerWorker((wasm, memory) => {
+    assert.equal(domain, 'SYS_SENTRY_SHRINCS_OWNER_V1');
+    memory.set(seed, wasm.seed_address());
+    memory.set(digest, wasm.digest_address());
+    assert.equal(wasm.run_payment(1, 2), 1);
+    return new Uint8Array(wasm.memory.buffer).slice(wasm.signature_address(), wasm.signature_address() + 5777);
+  }),
+  verify: (key, digest, domain, signature) => withOwnerWorker((wasm, memory) => {
+    assert.equal(domain, 'SYS_SENTRY_SHRINCS_OWNER_V1');
+    memory.set(key, wasm.public_address());
+    memory.set(digest, wasm.digest_address());
+    memory.set(signature, wasm.signature_address());
+    return wasm.verify_owner(signature.length) === 1;
+  }),
+};
+
+async function fixture(era = 'legacy-v3', { preparationActive = era === 'pq-v4', enrolled = true, pqOwner = era === 'pq-v4', banned = false, feeFunds = 1000000n, collateralPublicKey, privateChain = false, releaseNetwork } = {}) {
   const networkKey = releaseNetwork ?? (privateChain ? 'regtest' : 'testnet');
   const chainName = { mainnet: 'main', testnet: 'test', regtest: 'regtest' }[networkKey];
   const network = createDefaultSyscoinClient({ blockbookURL: 'http://127.0.0.1', networkKey }).network;
@@ -27,7 +59,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     })[networkKey] : GENESIS;
   const operator = era === 'legacy-v3'
     ? await sdk.importSentryOperatorKey('bls-basic', '00'.repeat(31) + '01')
-    : await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '03'.repeat(48));
+    : await sdk.deriveSentryOperatorKey('shrincs-sha256', '03'.repeat(48), genesisHash);
   const payer = ECPair.fromPrivateKey(Buffer.from('01'.repeat(32), 'hex'));
   const owner = await sdk.importSentryAuthorityKey('owner', 'secp256k1', '02'.repeat(32));
   const ownerPayment = bitcoinjs.payments.p2wpkh({ pubkey: Buffer.from(owner.publicKey, 'hex'), network });
@@ -38,14 +70,18 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
   const collateral = bitcoinjs.Transaction.fromHex(previous.toHex()); collateral.locktime = 1;
   const priorCollateral = bitcoinjs.Transaction.fromHex(collateral.toHex()); priorCollateral.locktime = 2;
   if (collateralPublicKey) priorCollateral.outs[0].script = Buffer.from('5220' + sdk.sentryP2MRRoot(genesisHash, 'collateral', collateralPublicKey), 'hex');
-  const pqOwnerKey = pqOwner ? await sdk.importSentryAuthorityKey('owner', 'slh-dsa-shake-128s',
-    (await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '06'.repeat(48))).secretKey) : undefined;
+  const pqOwnerKey = pqOwner ? await sdk.importSentryAuthorityKey('owner', 'shrincs-sha256', '06'.repeat(48), ownerCrypto) : undefined;
   const ownerRoot = pqOwnerKey && sdk.sentryP2MRRoot(genesisHash, 'owner', pqOwnerKey.publicKey);
   const rpcCalls = [];
   const deployment = { preparationActive };
+  if (preparationActive && !releaseNetwork && !privateChain) {
+    deployment.shrincsOwnerActive = true;
+    deployment.p2mr = { genesisHash, nextBlockHeight: 11, preparationActive: true, shrincsPaymentActive: true,
+      paymentSignatureSuite: 'shrincs-sha256-v1', shrincsOwnerActive: true };
+  }
   let nevmAddress = '';
   const record = {
-    publicKey: operator.publicKey, keyVersion: 1, recordVersion: 1, profile: 1,
+    publicKey: operator.publicKey, keyVersion: 1, recordVersion: 2, profile: 1,
     hasGlobalKey: true, active: true, revokedHeight: -1,
     childKeyCommitment: '01000200eb0010000100000064000000' + '66'.repeat(32) + '77'.repeat(32), activatedHeight: 1, genesisHash: genesisHash,
     height: 10, blockHash: 'ff'.repeat(32),
@@ -53,8 +89,8 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
   const node = { proTxHash: PROTX, operatorPublicKey: operator.publicKey, service: '1.2.3.4:18369',
     payoutAddress: payment.address, operatorPayoutAddress: '', operatorReward: 1,
     nevmAddress, operatorPayoutScript: '', collateralOutpoint: { txid: priorCollateral.getId(), vout: 0 },
-    ...(pqOwner ? { pqOwnerRecord: { commitment: ownerRoot, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) } } : {}),
-    ...(era === 'pq-v4' ? { globalKeyVersion: 1, pqRecord: { version: 1, profile: 1, keyVersion: 1, publicKey: operator.publicKey, childKeyCommitmentHex: record.childKeyCommitment, activatedHeight: 1 } } : {}),
+    ...(pqOwner ? { pqOwnerRecord: { commitment: ownerRoot, leafVersion: 0xc6, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) } } : {}),
+    ...(era === 'pq-v4' ? { globalKeyVersion: 1, pqRecord: { version: 2, profile: 1, keyVersion: 1, publicKey: operator.publicKey, childKeyCommitmentHex: record.childKeyCommitment, activatedHeight: 1 } } : {}),
   };
   const rpcCall = async (method, args) => {
     rpcCalls.push({ method, args });
@@ -63,7 +99,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     if (method === 'protx_capabilities') return { version: 1, genesisHash: genesisHash, network: chainName, era, height: 10, nextBlockHeight: 11, blockHash: 'ff'.repeat(32), requiredCollateralSatoshis: '1000000', ...deployment };
     if (method === 'protx_info') return { proTxHash: PROTX, operatorReward: node.operatorReward, collateralHash: node.collateralOutpoint.txid, collateralIndex: 0, state: { pubKeyOperator: operator.publicKey, ownerAddress: pqOwner ? sdk.sentryP2MRAddress(ownerRoot, network.bech32) : ownerPayment.address,
       registeredHeight: 1,
-      ...(pqOwner ? { ownerKeyType: 'slh-dsa', pqOwnerCommitment: ownerRoot, pqOwnerKeyVersion: 1, pqOwnerKeyActivationHeight: 5, pqOwnerDerivationNonce: '00'.repeat(32) } : {}),
+      ...(pqOwner ? { ownerKeyType: 'shrincs-sha256', pqOwnerSuite: 'shrincs-sha256', pqOwnerCommitment: ownerRoot, pqOwnerKeyVersion: 1, pqOwnerKeyActivationHeight: 5, pqOwnerDerivationNonce: '00'.repeat(32) } : {}),
       votingAddress: payment.address, payoutAddress: node.payoutAddress, operatorPayoutAddress: node.operatorPayoutAddress,
       PoSeBanHeight: banned ? 10 : -1, confirmedHash: '45'.repeat(32), service: node.service, nevmAddress } };
     if (method === 'protx_operator_key_info') { assert.deepEqual(args, [PROTX, true]); return enrolled ? record : { hasGlobalKey: false, active: false, revokedHeight: -1, genesisHash: genesisHash, height: 10, blockHash: 'ff'.repeat(32) }; }
@@ -96,7 +132,7 @@ async function fixture(era = 'legacy-v3', { preparationActive = false, enrolled 
     },
   };
   const adapter = createSentryAdapter({ rpcCall, network: networkKey, genesisHash, sdk, fundingClient });
-  return { adapter, rpcCall, fundingClient, genesisHash, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, deployment, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
+  return { adapter, rpcCall, fundingClient, record, genesisHash, operator, owner, ownerPayment, ownerRoot, pqOwnerKey, collateral, priorCollateral, payer, payment, previous, node, deployment, rpcCalls, setNEVM: (value) => { nevmAddress = value; } };
 }
 
 test('collateral capabilities follow the preparation flag reported by Core', async () => {
@@ -167,7 +203,7 @@ test('a new P2MR reward address requires preparation for registration, registrar
   f.node.operatorPayoutAddress = '';
   f.deployment.preparationActive = true;
   for (const request of requests) await f.adapter.prepare(request);
-  const pq = await fixture('pq-v4');
+  const pq = await fixture('pq-v4', { preparationActive: false });
   await assert.rejects(pq.adapter.prepare(requests[2]), { code: 'P2MR_PAYOUT_INACTIVE' });
   pq.deployment.preparationActive = true;
   await pq.adapter.prepare(requests[2]);
@@ -227,11 +263,21 @@ for (const era of ['legacy-v3', 'pq-v4']) test(`${era}: prepare -> operator auth
   await assert.rejects(f.adapter.validateSigned(row, wrong.toBase64()));
 });
 
+test('an active operator requires the SHA global and scheduled child profiles', async () => {
+  const { adapter, record } = await fixture('pq-v4');
+  const valid = { ...record };
+  for (const change of [{ recordVersion: 1 }, { profile: 2 }, { publicKey: '10'.repeat(32) },
+    { childKeyCommitment: '01000100' + valid.childKeyCommitment.slice(8) }]) {
+    Object.assign(record, valid, change);
+    await assert.rejects(adapter.context('testnet', PROTX), { code: 'invalid_authority_record' });
+  }
+});
+
 test('context keeps active PQ owners without requiring a removed legacy owner address', async () => {
   const f = await fixture('pq-v4', { pqOwner: true });
   const context = await f.adapter.context('testnet', PROTX);
   assert.equal(context.node.ownerKeyId, '00'.repeat(20));
-  assert.deepEqual(context.node.pqOwnerRecord, { commitment: f.ownerRoot, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) });
+  assert.deepEqual(context.node.pqOwnerRecord, { commitment: f.ownerRoot, leafVersion: 0xc6, keyVersion: 1, activatedHeight: 5, derivationNonce: '00'.repeat(32) });
 });
 
 test('the configured public collateral route returns only the registered transaction with witness stripped', async () => {
@@ -264,7 +310,7 @@ test('after activation the existing ECDSA owner can enroll the first P2MR owner 
   await assert.rejects(f.adapter.prepare({ ...base, operation: 'updateRegistrar',
     changes: { ownerAddress, payoutAddress: f.ownerPayment.address } }), { code: 'INVALID_OWNER_ENROLLMENT' });
   const prepared = await f.adapter.prepare({ ...base, operation: 'updateRegistrar', changes: { ownerAddress } });
-  const context = { ...await f.adapter.context('testnet', PROTX), registeredCollateralTransactionHex: f.priorCollateral.toHex(),
+  const context = { ...await f.adapter.context('testnet', PROTX), shrincsOwnerReleaseProfile: ownerProfile(f), registeredCollateralTransactionHex: f.priorCollateral.toHex(),
     previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
   const signed = await sdk.signSentryManagementOperation(prepared.request, context, f.owner);
   await f.adapter.authorize({ network: 'testnet', protx_hash: PROTX, prepared }, signed);
@@ -273,11 +319,11 @@ test('after activation the existing ECDSA owner can enroll the first P2MR owner 
 test('ordinary funded registration proves the cold policy before signing the fee PSBT', async () => {
   const f = await fixture('pq-v4', { preparationActive: true, feeFunds: 2100000n });
   const roleAddress = (role, key) => sdk.sentryP2MRAddress(sdk.sentryP2MRRoot(GENESIS, role, key), network.bech32);
-  const collateralAddress = roleAddress('collateral', '37'.repeat(32));
-  const cold = sdk.sentryColdKeyCommitment(GENESIS, '37'.repeat(32));
+  const collateralAddress = roleAddress('collateral', '37'.repeat(48));
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '37'.repeat(48));
   const body = { network: 'testnet', operation: 'register', changes: {
-    service: '1.2.3.5:18369', collateralAddress, collateralKeyCommitment: cold, ownerAddress: roleAddress('owner', '24'.repeat(32)),
-    votingAddress: roleAddress('voting', '4a'.repeat(32)), payoutAddress: f.payment.address, operatorRewardBasisPoints: 0,
+    service: '1.2.3.5:18369', collateralAddress, collateralKeyCommitment: cold, ownerAddress: roleAddress('owner', '24'.repeat(48)),
+    votingAddress: roleAddress('voting', '4a'.repeat(48)), payoutAddress: f.payment.address, operatorRewardBasisPoints: 0,
   }, xpub: 'vpub12345678901234567890', changeAddress: f.payment.address };
   await assert.rejects(f.adapter.prepare(body), { code: 'operation_not_supported' });
   f.deployment.fundedRegistration = true;
@@ -328,11 +374,11 @@ test('registration readback matches Core’s empty service without accepting a l
 test('pre-funded bound registration approves with the bootstrap owner and signs only fee inputs', async () => {
   const f = await fixture('pq-v4', { preparationActive: true });
   f.deployment.boundCollateralRegistration = true;
-  const cold = sdk.sentryColdKeyCommitment(GENESIS, '53'.repeat(32));
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '53'.repeat(48));
   const root = sdk.boundCollateralP2MRRoot(GENESIS, cold, f.ownerRoot);
   f.collateral.outs[0].script = Buffer.from('5220' + root, 'hex');
   // A funding transaction can carry many prior input witnesses. Registration uses its txid and output.
-  f.collateral.setWitness(0, Array.from({length: 9}, () => Buffer.alloc(7856, 1)));
+  f.collateral.setWitness(0, Array.from({length: 12}, () => Buffer.alloc(5777, 1)));
   const outpoint = { txid: f.collateral.getId(), vout: 0 };
   const body = { network: 'testnet', operation: 'register', collateralOutpoint: outpoint,
     xpub: 'vpub12345678901234567890', changeAddress: f.payment.address,
@@ -341,14 +387,14 @@ test('pre-funded bound registration approves with the bootstrap owner and signs 
       boundCollateral: { coldKeyCommitment: cold, bootstrapOwnerRoot: f.ownerRoot } } };
   const prepared = await f.adapter.prepare(body);
   assert(sdk.isSentryOwnerDraft(prepared.request));
-  const context = { ...await f.adapter.context('testnet', undefined, outpoint),
+  const context = { ...await f.adapter.context('testnet', undefined, outpoint), shrincsOwnerReleaseProfile: ownerProfile(f),
     previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
   const stripped = bitcoinjs.Transaction.fromHex(context.registration.collateralTransactionHex);
   assert.equal(stripped.getId(), outpoint.txid);
   assert.equal(stripped.hasWitnesses(), false);
   const derived = sdk.bindSentryOwnerDraft(prepared.request, context, { pqOwnerOpening: f.pqOwnerKey.publicKey,
     pqOwnerCommitment: 'a9'.repeat(32), pqOwnerDerivationNonce: '4d'.repeat(32) });
-  const signed = await sdk.signSentryManagementOperation(derived, context, f.pqOwnerKey, 'owner');
+  const signed = await sdk.signSentryManagementOperation(derived, context, f.pqOwnerKey, 'owner', ownerCrypto);
   const row = { network: 'testnet', prepared };
   const response = await f.adapter.authorize(row, signed);
   const psbt = bitcoinjs.Psbt.fromBase64(response.psbt.psbt, { network });
@@ -387,7 +433,7 @@ test('selecting confirmed PAYMENT principal forces it into the registration and 
       lib.createTransaction(options, change, outputs, rate, address, utxos, undefined, forced),
   };
   const adapter = createSentryAdapter({ rpcCall: rpc, network: 'testnet', genesisHash: GENESIS, sdk, fundingClient });
-  const cold = sdk.sentryColdKeyCommitment(GENESIS, '37'.repeat(32));
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '37'.repeat(48));
   const root = sdk.sentryCollateralRootFromCommitment(GENESIS, Buffer.from(cold, 'hex').reverse().toString('hex'));
   const body = { network: 'testnet', operation: 'register', feeRate: 1, xpub: paymentAddress, changeAddress: paymentAddress,
     fundingOutpoint: { txid: principal.getId(), vout: 0 },
@@ -409,7 +455,7 @@ test('selecting confirmed PAYMENT principal forces it into the registration and 
 
 test('a PQ vote obtains its collateral key commitment from the confirmed bound output', async () => {
   const f = await fixture('pq-v4', { preparationActive: true });
-  const cold = sdk.sentryColdKeyCommitment(GENESIS, '22'.repeat(32));
+  const cold = sdk.sentryColdKeyCommitment(GENESIS, '22'.repeat(48));
   const bootstrap = '34'.repeat(32), voter = '48'.repeat(32), proposal = '97'.repeat(32);
   const root = sdk.boundCollateralP2MRRoot(GENESIS, cold, bootstrap);
   const story = JSON.stringify({ type: 1, name: 'payout' });
@@ -450,10 +496,10 @@ test('collateral rollover enforces old P2WPKH input, public target, equal princi
   assert.equal(details.rollover.valueSatoshis, '1000000');
   assert.equal(details.rollover.scriptHex, '5220' + root);
   assert(!prepared.request.transactionHex.includes(f.pqOwnerKey.publicKey));
-  const context = { ...current, previousTransactions: [f.previous.toHex(), f.priorCollateral.toHex()], maxFeeSatoshis: '1000000' };
+  const context = { ...current, shrincsOwnerReleaseProfile: ownerProfile(f), previousTransactions: [f.previous.toHex(), f.priorCollateral.toHex()], maxFeeSatoshis: '1000000' };
   const opened = sdk.bindSentryOwnerDraft(prepared.request, context, { pqOwnerOpening: f.pqOwnerKey.publicKey,
-    pqOwnerCommitment: sdk.sentryP2MRRoot(GENESIS, 'owner', '59'.repeat(32)), pqOwnerDerivationNonce: '07'.repeat(32) });
-  const authority = await sdk.signSentryManagementOperation(opened, context, f.pqOwnerKey);
+    pqOwnerCommitment: sdk.sentryP2MRRoot(GENESIS, 'owner', '59'.repeat(48)), pqOwnerDerivationNonce: '07'.repeat(32) });
+  const authority = await sdk.signSentryManagementOperation(opened, context, f.pqOwnerKey, 'owner', ownerCrypto);
   assert.equal(authority.complete, true);
   const row = { network: 'testnet', protx_hash: PROTX, prepared };
   const { psbt } = await f.adapter.authorize(row, authority);
@@ -476,24 +522,24 @@ test('banned nodes may restore service but cannot change their NEVM address', as
 
 test('operator preparation requires owner and new operator proof before fee PSBT', async () => {
   const f = await fixture('legacy-v3', { preparationActive: true, enrolled: false });
-  const candidate = await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '04'.repeat(48));
+  const candidate = await sdk.deriveSentryOperatorKey('shrincs-sha256', '04'.repeat(48), GENESIS);
   const prepared = await f.adapter.prepare({ operation: 'registerOperator', network: 'testnet', proTxHash: PROTX,
     changes: { operatorPublicKey: candidate.publicKey, childKeyCommitment: '01000200eb0010000100000064000000' + '66'.repeat(32) + '77'.repeat(32), keyVersion: 1 },
     xpub: 'vpub12345678901234567890', changeAddress: f.payment.address });
-  const context = { ...await f.adapter.context('testnet', PROTX), registeredCollateralTransactionHex: f.priorCollateral.toHex(),
+  const context = { ...await f.adapter.context('testnet', PROTX), shrincsOwnerReleaseProfile: ownerProfile(f), registeredCollateralTransactionHex: f.priorCollateral.toHex(),
     previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
   const row = { network: 'testnet', protx_hash: PROTX, prepared };
   const ownerSigned = await sdk.signSentryManagementOperation(prepared.request, context, f.owner);
   assert.equal(ownerSigned.complete, false);
   await assert.rejects(f.adapter.authorize(row, ownerSigned), /invalid_node_authorization/);
-  const key = await sdk.importSentryAuthorityKey('operator', candidate.scheme, candidate.secretKey);
+  const key = await sdk.importSentryAuthorityKey('operator', candidate.scheme, candidate.secretKey, undefined, GENESIS);
   const complete = await sdk.signSentryManagementOperation({ ...prepared.request, transactionHex: ownerSigned.transactionHex }, context, key);
   assert.equal(complete.complete, true);
   await f.adapter.authorize(row, complete);
 });
 
 test('operator preparation checks the confirmed collateral before offering the candidate for approval', async () => {
-  const candidate = await sdk.deriveSentryOperatorKey('slh-dsa-shake-128s', '04'.repeat(48));
+  const candidate = await sdk.deriveSentryOperatorKey('shrincs-sha256', '04'.repeat(48), GENESIS);
   const f = await fixture('legacy-v3', { preparationActive: true, enrolled: false, collateralPublicKey: candidate.publicKey });
   // The collateral can come from a historical batch larger than a Sentry update.
   for (let i = 0; i < 256; ++i) f.priorCollateral.addOutput(f.payment.output, 1000n);
@@ -531,7 +577,7 @@ for (const era of ['legacy-v3', 'pq-v4']) test(`${era}: revocation requires the 
   const prepared = await f.adapter.prepare({ operation: 'revoke', network: 'testnet', proTxHash: PROTX,
     changes: { reason: 1 }, xpub: 'vpub12345678901234567890', changeAddress: f.payment.address });
   const context = { ...await f.adapter.context('testnet', PROTX), previousTransactions: [f.previous.toHex()], maxFeeSatoshis: '1000000' };
-  const key = await sdk.importSentryAuthorityKey('operator', f.operator.scheme, f.operator.secretKey);
+  const key = await sdk.importSentryAuthorityKey('operator', f.operator.scheme, f.operator.secretKey, undefined, GENESIS);
   const signed = await sdk.signSentryManagementOperation(prepared.request, context, key);
   assert.equal(signed.complete, true);
   await f.adapter.authorize({ network: 'testnet', protx_hash: PROTX, prepared }, signed);
@@ -569,13 +615,13 @@ for (const releaseNetwork of ['regtest', 'testnet', 'mainnet']) test(
         } }, addresses: [paymentAddress],
       });
       assert.equal(options.regtestShrincsPaymentAddresses, undefined);
-      assert.equal(utxos.utxos.length, 1);
+      assert.equal(utxos.utxos.length, change === address ? 2 : 1);
       assert.equal(syscoinjs.utils.sanitizeBlockbookUTXOs(address, utxos, network, options).utxos[0].type, 'P2MR_SHRINCS_STATELESS');
       return lib.createTransaction(options, change, outputs, rate, address, utxos, undefined, forced);
     },
   };
   const adapter = createSentryAdapter({ rpcCall: rpc, network: releaseNetwork, genesisHash, sdk, fundingClient });
-  const cold = sdk.sentryColdKeyCommitment(genesisHash, '37'.repeat(32));
+  const cold = sdk.sentryColdKeyCommitment(genesisHash, '37'.repeat(48));
   const root = sdk.sentryCollateralRootFromCommitment(genesisHash, Buffer.from(cold, 'hex').reverse().toString('hex'));
   const body = { network: releaseNetwork, operation: 'register', feeRate: 1, xpub: paymentAddress, changeAddress, fundingProfile: 'p2mr-hd-v1',
     fundingOutpoint: { txid: principal.getId(), vout: 0 },
@@ -583,6 +629,8 @@ for (const releaseNetwork of ['regtest', 'testnet', 'mainnet']) test(
       collateralKeyCommitment: cold, votingAddress: sdk.sentryP2MRAddress('71'.repeat(32), network.bech32),
       ownerAddress: sdk.sentryP2MRAddress(f.ownerRoot, network.bech32), payoutAddress: f.payment.address, operatorRewardBasisPoints: 0 } };
   await assert.rejects(adapter.prepare(body), { code: 'selected_p2mr_account_required' });
+  const imported = { ...body, fundingProfile: undefined, changeAddress: paymentAddress };
+  await assert.rejects(adapter.prepare(imported), { code: 'selected_p2mr_account_required' });
   const next = { genesisHash, nextBlockHeight: 11, preparationActive: true, shrincsPaymentActive: true,
     paymentSignatureSuite: 'shrincs-sha256-v1', shrincsOwnerActive: true };
   f.deployment.p2mr = { ...next, paymentSignatureSuite: undefined };
@@ -627,21 +675,24 @@ for (const releaseNetwork of ['regtest', 'testnet', 'mainnet']) test(
   assert.equal(Object.hasOwn(context, 'shrincsPaymentStatus'), false);
   await assert.rejects(adapter.prepare({ ...body, changeAddress: paymentAddress }), { code: 'bad_change_address' });
   await assert.rejects(adapter.prepare({ ...body, fundingOutpoint: undefined }), { code: 'selected_p2mr_account_required' });
+  const changes = { ...body.changes, ownerLeafVersion: 0xc6 };
+  if (!publicNetwork) {
+    await assert.rejects(adapter.prepare(body), { code: 'operation_not_supported' });
+    await assert.rejects(adapter.prepare({ ...body, changes }), { code: 'operation_not_supported' });
+    return;
+  }
   const prepared = await adapter.prepare(body);
   const tx = sdk.decodeSentryTransaction(prepared.request.transactionHex);
   assert.deepEqual(tx.inputs.map(input => input.txid), [principal.getId()]);
   assert.ok(tx.outputs.some(o => o.scriptHex === '5220' + 'd3'.repeat(32)));
   assert.equal(prepared.usesShrincsFunding, true);
-  const changes = { ...body.changes, ownerLeafVersion: 0xc6 };
-  if (publicNetwork) {
-    const root = sdk.sentryP2MRRoot(genesisHash, 'owner', '41'.repeat(48), 0xc6);
-    changes.ownerAddress = sdk.sentryP2MRAddress(root, network.bech32);
-    const owner = await adapter.prepare({ ...body, changes });
-    assert.equal(owner.usesShrincsOwner, true);
-    assert.equal(sdk.inspectSentryManagementOperation(owner.request).requiresShrincsOwner, true);
-  } else {
-    await assert.rejects(adapter.prepare({ ...body, changes }), { code: 'operation_not_supported' });
-  }
+  const owner = await adapter.prepare({ ...body, changes });
+  assert.equal(owner.usesShrincsOwner, true);
+  assert.equal(sdk.inspectSentryManagementOperation(owner.request).requiresShrincsOwner, true);
+  assert.equal(prepared.request.transactionHex, owner.request.transactionHex);
+  const fixed = await adapter.prepare(imported);
+  assert.equal(fixed.usesShrincsFunding, true);
+  assert.ok(sdk.decodeSentryTransaction(fixed.request.transactionHex).outputs.some(o => o.scriptHex === paymentScript.toString('hex')));
   const priced = bitcoinjs.Transaction.fromHex(prepared.request.transactionHex);
   priced.setWitness(0, [Buffer.alloc(5777), Buffer.alloc(48), Buffer.alloc(68), Buffer.alloc(33)]);
   const actualFee = 1200000n - priced.outs.reduce((sum, output) => sum + output.value, 0n);

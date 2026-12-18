@@ -70,11 +70,11 @@ test('production collateral builder preserves exact OP_RETURN, non-RBF inputs an
   });
 });
 
-test('production collateral builder quotes the P2MR payment input at 2040 vbytes', async () => {
+test('production collateral builder keeps the 2040 vbyte bound for an unverified P2MR input', async () => {
   const address = bitcoinjs.address.toBech32(Buffer.alloc(32, 7), 2, network.bech32);
   const fees = [];
   for (const fundingAddress of [changeAddress, address]) {
-    await withBlockbook([rawUtxo(20_000_000_000, '6', { address: fundingAddress })], async client => {
+    await withBlockbook([rawUtxo(20_000_000_000, '6', { address: fundingAddress, type: 'P2MR_SHRINCS_STATELESS' })], async client => {
       const result = await buildCollateralPsbt({ opReturnHex: 'ab'.repeat(32), xpub, changeAddress, feeRate: 10, syscoinClient: client });
       const psbt = bitcoinjs.Psbt.fromBase64(result.psbt.psbt, { network });
       const input = psbt.data.inputs[0].witnessUtxo;
