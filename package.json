@@ -2,7 +2,7 @@
   "name": "sysnode",
   "version": "1.0.0",
   "engines": {
-    "node": ">=26.13.1 <27"
+    "node": ">=26.15.1 <27"
   },
   "description": "Syscoin backend for masternode and governance stats",
   "main": "server.js",
