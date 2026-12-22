@@ -15,6 +15,8 @@ module.exports = {
     subVersion: 0,
     protocol: 0,
     currentBlock: 0,
+    tipHash: null,
+    blockSubsidySats: null,
     date: 0,
     avgBlockTime: 0,
     mnTotal: 0,

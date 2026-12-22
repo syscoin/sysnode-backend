@@ -41,6 +41,7 @@ const COINGECKO_TIMEOUT_MS = 10_000;
 // Bound the optional fallback on nodes which omit governancebudget.
 const SB_BUDGET_TIMEOUT_MS = 5_000;
 const BLOCK_SAMPLE = 576;
+const SUBSIDY_TIMEOUT_MS = 5_000;
 const CORE_GROUPS = ["chain", "node", "governance"];
 
 // Promise.race a work-promise against a timeout timer. The timer is unref'd
@@ -115,6 +116,29 @@ async function fetchMarketData() {
   return result;
 }
 
+async function subsidyAtTip(rpc, hash, height) {
+  // SYSCOIN: getblockstats reads block and undo files. Only reuse a
+  // successful observation if this is still the very same tip.
+  if (data.tipHash === hash && data.currentBlock === height &&
+      Number.isSafeInteger(data.blockSubsidySats) && data.blockSubsidySats >= 0) {
+    return data.blockSubsidySats;
+  }
+  try {
+    const stats = await withTimeout(
+      rpc.getBlockStats(hash, ["blockhash", "height", "subsidy"]).call(),
+      SUBSIDY_TIMEOUT_MS, "getBlockStats"
+    );
+    if (stats?.height === height && stats.blockhash === hash &&
+        Number.isSafeInteger(stats.subsidy) && stats.subsidy >= 0) {
+      return stats.subsidy;
+    }
+  } catch {
+    // The other network metrics remain available even if this method is
+    // disabled or block data is temporarily unavailable. Retry next tick.
+  }
+  return null;
+}
+
 async function fetchChainHead() {
   const rpc = rpcServices(client.callRpc);
   const network = await rpc.getNetworkInfo().call();
@@ -125,7 +149,7 @@ async function fetchChainHead() {
 
   // Headers remain available on pruned nodes. Retry a missing sample on the
   // next scheduled tick so an outage cannot trigger a height-sized RPC loop.
-  async function headerTime(height) {
+  async function sampleHeader(height) {
     const hash = await rpc.getBlockHash(height).call();
     if (!hash) throw new Error(`Missing Core block hash at height ${height}`);
     const header = await rpc.getBlockHeader(hash).call();
@@ -133,22 +157,24 @@ async function fetchChainHead() {
         header.height !== height || header.confirmations < 0) {
       throw new Error(`Invalid Core header at height ${height}`);
     }
-    return header.time;
+    return { hash, time: header.time };
   }
 
-  const genesis = await headerTime(0);
-  const tip = await headerTime(currentBlock);
+  const genesis = await sampleHeader(0);
+  const tip = await sampleHeader(currentBlock);
   // Genesis may predate the first mined block by years on a fresh network.
   // Only intervals between mined headers measure the current production rate.
   const intervals = Math.min(currentBlock - 1, BLOCK_SAMPLE);
-  const start = intervals === 0 ? tip : await headerTime(currentBlock - intervals);
+  const start = intervals === 0 ? tip : await sampleHeader(currentBlock - intervals);
   return {
     version: network.version,
     subVersion: network.subversion,
     protocol: network.protocolversion,
-    date: moment(genesis * 1000).format("MMMM Do YYYY, h:mm:ss a"),
+    date: moment(genesis.time * 1000).format("MMMM Do YYYY, h:mm:ss a"),
     currentBlock,
-    avgBlockTime: tip > start ? ((tip - start) * 1000) / intervals : null,
+    tipHash: tip.hash,
+    blockSubsidySats: await subsidyAtTip(rpc, tip.hash, currentBlock),
+    avgBlockTime: tip.time > start.time ? ((tip.time - start.time) * 1000) / intervals : null,
   };
 }
 

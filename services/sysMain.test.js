@@ -8,6 +8,7 @@ jest.mock('../services/rpcClient', () => {
     getNetworkInfo: jest.fn(),
     getBlockHeader: jest.fn(),
     getBlockCount: jest.fn(),
+    getBlockStats: jest.fn(),
     getBlockHash: jest.fn(),
     getGovernanceInfo: jest.fn(),
     getSuperblockBudget: jest.fn(),
@@ -18,6 +19,7 @@ jest.mock('../services/rpcClient', () => {
     getNetworkInfo: () => builder(mockCalls.getNetworkInfo),
     getBlockHeader: (hash) => builder(() => mockCalls.getBlockHeader(hash)),
     getBlockCount: () => builder(mockCalls.getBlockCount),
+    getBlockStats: (hash, stats) => builder(() => mockCalls.getBlockStats(hash, stats)),
     getBlockHash: (h) => builder(() => mockCalls.getBlockHash(h)),
     getGovernanceInfo: () => builder(mockCalls.getGovernanceInfo),
     // Core supports both getSuperblockBudget() and getSuperblockBudget(height).
@@ -65,6 +67,9 @@ function primeHappyRpc() {
   });
   rpc.getBlockCount.mockResolvedValue(2_000_000);
   rpc.getBlockHash.mockImplementation(async (h) => 'hash:' + h);
+  rpc.getBlockStats.mockImplementation(async (hash) => ({
+    blockhash: hash, height: Number(hash.split(':')[1]), subsidy: 6_702_877_373,
+  }));
   rpc.getBlockHeader.mockImplementation(async (hash) => {
     const height = Number(hash.split(':')[1]);
     return { height, time: height === 0 ? 1456832400 : 1_700_000_600 - (2_000_000 - height) * 150 };
@@ -114,6 +119,77 @@ describe('sysMain periodic aggregator', () => {
     // If it auto-started, currentTickMs would have changed or lastGoodAt would be set.
     expect(sysMain.getDiagnostics().lastGoodAt).toBe(0);
     expect(sysMain.getDiagnostics().currentTickMs).toBe(sysMain.BASE_TICK_MS);
+  });
+
+  test('reads the subsidy at the sampled hash and refreshes on a same-height replacement', async () => {
+    primeHappyRpc();
+    await sysMain.tick();
+    expect(rpc.getBlockStats).toHaveBeenCalledWith('hash:2000000', ['blockhash', 'height', 'subsidy']);
+    expect(data.blockSubsidySats).toBe(6_702_877_373);
+    await sysMain.tick();
+    expect(rpc.getBlockStats).toHaveBeenCalledTimes(1);
+
+    rpc.getBlockHash.mockImplementation(async h => 'replacement:' + h);
+    rpc.getBlockStats.mockResolvedValueOnce({ blockhash: 'hash:2000000', height: 2_000_000, subsidy: 6_702_877_373 });
+    await sysMain.tick();
+    expect(data.blockSubsidySats).toBeNull();
+    const report = await request(statsApp).get('/mnstats').expect(200);
+    expect(report.body.stats.mn_stats.roi).toBeNull();
+    expect(report.body.stats.income_stats.sys.yearly).toBeNull();
+    expect(report.body.stats.mn_stats.enabled).toBe('1,450');
+
+    await sysMain.tick();
+    expect(rpc.getBlockStats).toHaveBeenCalledTimes(3);
+    expect(data.blockSubsidySats).toBe(6_702_877_373);
+  });
+
+  test.each([
+    undefined, null, -1, 0.5, '6049346830', Number.MAX_SAFE_INTEGER + 1,
+  ])('invalid subsidy %p leaves unrelated node data available', async subsidy => {
+    primeHappyRpc();
+    rpc.getBlockStats.mockResolvedValue({ blockhash: 'hash:2000000', height: 2_000_000, subsidy });
+    expect((await sysMain.tick()).ok).toBe(true);
+    expect(data.blockSubsidySats).toBeNull();
+    expect(data.mnTotal).toBe(1_500);
+  });
+
+  test('an unavailable rate at a new height clears the previous estimate', async () => {
+    primeHappyRpc();
+    await sysMain.tick();
+    rpc.getBlockCount.mockResolvedValue(2_000_001);
+    rpc.getBlockStats.mockRejectedValueOnce(new Error('pruned'));
+    await sysMain.tick();
+    expect(data.blockSubsidySats).toBeNull();
+    expect(data.currentBlock).toBe(2_000_001);
+    rpc.getBlockStats.mockResolvedValueOnce({ blockhash: 'hash:2000001', height: 2_000_000, subsidy: 1 });
+    await sysMain.tick();
+    expect(data.blockSubsidySats).toBeNull();
+    await sysMain.tick();
+    expect(data.blockSubsidySats).toBe(6_702_877_373);
+  });
+
+  test('matches the observed fee-free Sentry payment at mainnet height 2364140', async () => {
+    primeHappyRpc();
+    const hash = '9d128d93dc62e2f2964eaf49d3d2ea37120caecb6a668bd565f87ab87912eb7d';
+    const height = 2_364_140;
+    rpc.getBlockCount.mockResolvedValue(height);
+    rpc.getBlockHash.mockImplementation(async h => h === height ? hash : 'hash:' + h);
+    rpc.getBlockHeader.mockImplementation(async h => {
+      const n = h === hash ? height : Number(h.split(':')[1]);
+      return { height: n, time: 1_400_000_000 + n * 150 };
+    });
+    rpc.getBlockStats.mockResolvedValue({ height, blockhash: hash, subsidy: 6_049_346_830 });
+    rpc.getGovernanceInfo.mockResolvedValue({
+      lastsuperblock: 2_347_680, nextsuperblock: 2_365_200,
+      superblockcycle: 17_520, superblockmaturitywindow: 1_728, proposalfee: 50,
+    });
+    rpc.masternode_count.mockResolvedValue({ total: 3_130, enabled: 2_110 });
+    expect((await sysMain.tick()).ok).toBe(true);
+    expect(rpc.getBlockStats).toHaveBeenCalledWith(hash, ['blockhash', 'height', 'subsidy']);
+    const response = await request(statsApp).get('/mnstats').expect(200);
+    const report = response.body.stats;
+    expect(report.mn_stats).toMatchObject({ enabled: '2,110', roi: '4.52%', roi_one: '6.10%', roi_two: '9.04%' });
+    expect(report.income_stats.sys.yearly).toBe('4520.67 SYS');
   });
 
   test('successful tick atomically populates every expected dataStore field', async () => {

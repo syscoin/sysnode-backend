@@ -49,9 +49,6 @@ function calculations() {
   const oneDay = 365;
   const oneWeek = 52;
   const oneMonth = 12;
-  const rewardPerBlock = 52.91745294;
-  const oneYearIncreaseSen = 1.35;
-  const twoYearIncreaseSen = 2;
   const sbTotal = numeric("governance", "superBlockCycle", { integer: true });
   const days = 3600000;
   const usd = numeric("market", "sysUsd");
@@ -60,18 +57,23 @@ function calculations() {
   const total = numeric("node", "mnTotal", { integer: true });
   const enabled = numeric("node", "mnEnabled", { integer: true });
   const locked = total === null ? null : total * reqCoin;
-  const annualTotalRewards = rewardPerBlock * 24 * 24 * 365;
-  // Zero nodes is a valid observed count, not a valid reward denominator.
-  const yearly =
-    enabled !== null && enabled > 0 ? annualTotalRewards / enabled : null;
-  const yearlyOne =
-    enabled !== null && enabled > 0
-      ? (rewardPerBlock * oneYearIncreaseSen * 24 * 24 * 365) / enabled
-      : null;
-  const yearlyTwo =
-    enabled !== null && enabled > 0
-      ? (rewardPerBlock * twoYearIncreaseSen * 24 * 24 * 365) / enabled
-      : null;
+  const subsidy = numeric("chain", "blockSubsidySats", { integer: true });
+
+  // SYSCOIN: mirror GetBlockMNSubsidy in base units. Core applies the floor
+  // before truncating the seniority bonus. Annualize today's gross rate only.
+  function grossAnnual(shift) {
+    if (subsidy === null || !enabled) return null;
+    const base = Math.max(527_500_000, Math.trunc(subsidy * 0.75));
+    const payment = base + Math.trunc(base * shift);
+    return (payment / 100_000_000) * 210_240 / enabled;
+  }
+  const yearly = grossAnnual(0);
+  const yearlyOne = grossAnnual(0.35);
+  const yearlyTwo = grossAnnual(1);
+
+  function roi(gross) {
+    return gross === null ? null : fixed((gross / reqCoin) * 100, 2, "", "%");
+  }
 
   function incomeStats(yearlyReward) {
     const income = (price, divisor, places, prefix, suffix) =>
@@ -145,15 +147,9 @@ function calculations() {
         enabled !== null && enabled > 0
           ? duration((enabled / 24) * days)
           : null,
-      roi: yearly === null ? null : fixed((yearly / reqCoin) * 100, 2, "", "%"),
-      roi_one:
-        yearly === null
-          ? null
-          : fixed((yearly / reqCoin) * oneYearIncreaseSen * 100, 2, "", "%"),
-      roi_two:
-        yearly === null
-          ? null
-          : fixed((yearly / reqCoin) * twoYearIncreaseSen * 100, 2, "", "%"),
+      roi: roi(yearly),
+      roi_one: roi(yearlyOne),
+      roi_two: roi(yearlyTwo),
     },
     price_stats: {
       price_usd: formatted(usd, "0,0.0000"),

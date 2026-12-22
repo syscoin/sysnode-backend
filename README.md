@@ -33,7 +33,8 @@ Authenticated routes (cookie + CSRF, same-site):
 ## Requirements
 
 - Node.js 26.15.1 (pinned in `.nvmrc` and CI; engines allow patched Node 26 releases from 26.15.1, below 27)
-- A reachable `syscoind` on mainnet or testnet, with RPC enabled
+- A reachable `syscoind` on mainnet or testnet, with RPC enabled. The reward estimates in `/mnstats` use `getblockstats` for the sampled tip hash. If the subsidy is unavailable, the estimates are null until a successful read. The enabled node count and governance metrics remain independent.
+  The estimates annualize the current Sentry subsidy over 210,240 blocks at the current enabled count. They exclude transaction fees and future subsidy changes and show income before any operator split.
 - SMTP server for verification emails and vote reminders (or `MAIL_TRANSPORT=log` for dry-run)
 - SQLite 3 (via `better-sqlite3`, no separate install; native module compiles at `npm install`)
 
