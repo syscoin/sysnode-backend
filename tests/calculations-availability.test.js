@@ -26,8 +26,9 @@ const happy = {
   mnTotal: 1500,
   mnEnabled: 1450,
   poseBanned: 50,
-  lastSuperBlock: 2036160,
-  nextSuperBlock: 2053680,
+  lastSuperBlock: 1997280,
+  nextSuperBlock: 2014800,
+  superBlockCycle: 17520,
   proposalFee: 50,
   budget: 927712,
   superBlockNextDate: "November 1st 2026",
@@ -160,7 +161,7 @@ test("market cold failure leaves valid Core data and native rewards usable", () 
   expect(result.mn_stats.coins_percent_locked).toBeNull();
   expect(result.mn_stats.masternode_price_usd).toBeNull();
   expect(result.blockchain_stats.connections).toBe("1,999,999");
-  expect(result.superblock_stats.next_superblock).not.toBeNull();
+  expect(result.superblock_stats.next_superblock).toBe("SB115 - 2014800");
   expect(leaves(result.price_stats).every((value) => value === null)).toBe(
     true
   );

@@ -52,7 +52,7 @@ function calculations() {
   const rewardPerBlock = 52.91745294;
   const oneYearIncreaseSen = 1.35;
   const twoYearIncreaseSen = 2;
-  const sbTotal = 17520;
+  const sbTotal = numeric("governance", "superBlockCycle", { integer: true });
   const days = 3600000;
   const usd = numeric("market", "sysUsd");
   const btc = numeric("market", "sysBtc");
@@ -101,7 +101,7 @@ function calculations() {
   }
   function blockLabel(key) {
     const block = numeric("governance", key, { integer: true });
-    return block === null ? null : "SB" + block / sbTotal + " - " + block;
+    return block === null || !sbTotal ? null : "SB" + block / sbTotal + " - " + block;
   }
   function budget(key) {
     const value = numeric("governance", key);

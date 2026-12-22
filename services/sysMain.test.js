@@ -1,3 +1,4 @@
+const moment = require('moment');
 const data = require('../data/dataStore');
 const express = require('express');
 const request = require('supertest');
@@ -5,7 +6,7 @@ const request = require('supertest');
 jest.mock('../services/rpcClient', () => {
   const mockCalls = {
     getNetworkInfo: jest.fn(),
-    getBlock: jest.fn(),
+    getBlockHeader: jest.fn(),
     getBlockCount: jest.fn(),
     getBlockHash: jest.fn(),
     getGovernanceInfo: jest.fn(),
@@ -15,7 +16,7 @@ jest.mock('../services/rpcClient', () => {
   const builder = (fn) => ({ call: () => fn() });
   const rpcServices = () => ({
     getNetworkInfo: () => builder(mockCalls.getNetworkInfo),
-    getBlock: (hash) => builder(() => mockCalls.getBlock(hash)),
+    getBlockHeader: (hash) => builder(() => mockCalls.getBlockHeader(hash)),
     getBlockCount: () => builder(mockCalls.getBlockCount),
     getBlockHash: (h) => builder(() => mockCalls.getBlockHash(h)),
     getGovernanceInfo: () => builder(mockCalls.getGovernanceInfo),
@@ -62,31 +63,20 @@ function primeHappyRpc() {
     subversion: '/Syscoin Core:5.0.8.2/',
     protocolversion: 70022,
   });
-  rpc.getBlock.mockImplementation(async (hash) => {
-    if (hash === '00000c255f9999002258ddd4d4c86a4b758a5e2ec07e7d69b3e8e7f3fbd44b92') {
-      return { time: 1456832400 }; // genesis
-    }
-    if (hash === 'hash:tip-1') return { time: 1_700_000_600 };
-    if (hash === 'hash:tip-577') return { time: 1_700_000_600 - 86_400 };
-    return { time: 1_700_000_600 };
-  });
   rpc.getBlockCount.mockResolvedValue(2_000_000);
-  rpc.getBlockHash.mockImplementation(async (h) => {
-    if (h === 1_999_999) return 'hash:tip-1';
-    if (h === 1_999_999 - 576) return 'hash:tip-577';
-    return `hash:${h}`;
+  rpc.getBlockHash.mockImplementation(async (h) => 'hash:' + h);
+  rpc.getBlockHeader.mockImplementation(async (hash) => {
+    const height = Number(hash.split(':')[1]);
+    return { height, time: height === 0 ? 1456832400 : 1_700_000_600 - (2_000_000 - height) * 150 };
   });
   rpc.getGovernanceInfo.mockResolvedValue({
-    lastsuperblock: 2_036_160,
-    nextsuperblock: 2_053_680,
+    lastsuperblock: 1_997_280,
+    nextsuperblock: 2_014_800,
+    superblockcycle: 17520,
+    superblockmaturitywindow: 1728,
     proposalfee: 50,
   });
-  // Current-cycle budget (no-arg call).
-  rpc.getSuperblockBudget.mockImplementation(async (height) => {
-    if (height === undefined) return 927_712;
-    // Projected sb1..sb5 budgets (height-arg call).
-    return 927_712 + height;
-  });
+  rpc.getSuperblockBudget.mockResolvedValue(927_712);
   rpc.masternode_count.mockResolvedValue({ total: 1_500, enabled: 1_450 });
   axios.get.mockResolvedValue(HAPPY_GECKO);
 }
@@ -144,13 +134,13 @@ describe('sysMain periodic aggregator', () => {
     // Chain fields (from RPC)
     expect(data.version).toBe(5080200);
     expect(data.protocol).toBe(70022);
-    expect(data.currentBlock).toBe(1_999_999);
+    expect(data.currentBlock).toBe(2_000_000);
     expect(typeof data.avgBlockTime).toBe('number');
     expect(data.avgBlockTime).toBeGreaterThan(0);
 
     // Governance fields
-    expect(data.lastSuperBlock).toBe(2_036_160);
-    expect(data.nextSuperBlock).toBe(2_053_680);
+    expect(data.lastSuperBlock).toBe(1_997_280);
+    expect(data.nextSuperBlock).toBe(2_014_800);
     expect(data.proposalFee).toBe(50);
     expect(data.budget).toBe(927_712);
     expect(typeof data.superBlockNextDate).toBe('string');
@@ -159,8 +149,8 @@ describe('sysMain periodic aggregator', () => {
 
     // Projected sb1..sb5 and their budgets
     for (const n of [1, 2, 3, 4, 5]) {
-      expect(data[`sb${n}`]).toBe(2_053_680 + 17520 * n);
-      expect(data[`sb${n}Budget`]).toBe(927_712 + (2_053_680 + 17520 * n));
+      expect(data[`sb${n}`]).toBe(2_014_800 + 17520 * n);
+      expect(data[`sb${n}Budget`]).toBe('To be determined');
       expect(typeof data[`sb${n}EstDate`]).toBe('string');
     }
 
@@ -193,9 +183,9 @@ describe('sysMain periodic aggregator', () => {
     expect(res.ok).toBe(false);
 
     expect(res.coreOk).toBe(true);
-    expect(data.currentBlock).toBe(1_999_999);
+    expect(data.currentBlock).toBe(2_000_000);
     expect(data.mnEnabled).toBe(1_450);
-    expect(data.nextSuperBlock).toBe(2_053_680);
+    expect(data.nextSuperBlock).toBe(2_014_800);
     expect(data.sysUsd).toBe(INITIAL_DATA_SNAPSHOT.sysUsd);
     expect(rpc.getNetworkInfo).toHaveBeenCalledTimes(1);
     expect(rpc.masternode_count).toHaveBeenCalledTimes(1);
@@ -210,8 +200,8 @@ describe('sysMain periodic aggregator', () => {
     expect(response.body.stats.mn_stats.enabled).toBe('1,450');
     expect(response.body.stats.mn_stats.total_locked).toBe('150,000,000.00');
     expect(response.body.stats.mn_stats.roi).toMatch(/^\d+(?:\.\d+)?%$/);
-    expect(response.body.stats.blockchain_stats.connections).toBe('1,999,999');
-    expect(response.body.stats.superblock_stats.next_superblock).toContain('2053680');
+    expect(response.body.stats.blockchain_stats.connections).toBe('2,000,000');
+    expect(response.body.stats.superblock_stats.next_superblock).toContain('2014800');
     expect(response.body.stats.price_stats.price_usd).toBeNull();
     expect(response.body.stats.income_stats.usd.daily).toBeNull();
     expect(response.body.stats.income_stats.sys.daily).toContain(' SYS');
@@ -480,11 +470,7 @@ describe('sysMain periodic aggregator', () => {
 
   test('RPC failure does not partially mutate Core snapshot, but healthy market remains available', async () => {
     // CoinGecko succeeds, chain-head succeeds, but governance fails.
-    axios.get.mockResolvedValue(HAPPY_GECKO);
-    rpc.getNetworkInfo.mockResolvedValue({ version: 1, subversion: '/x/', protocolversion: 1 });
-    rpc.getBlock.mockResolvedValue({ time: 1_700_000_000 });
-    rpc.getBlockCount.mockResolvedValue(10);
-    rpc.getBlockHash.mockResolvedValue('hash');
+    primeHappyRpc();
     rpc.getGovernanceInfo.mockRejectedValue(new Error('Core unavailable'));
     rpc.masternode_count.mockResolvedValue({ total: 1, enabled: 1 });
 
@@ -499,32 +485,12 @@ describe('sysMain periodic aggregator', () => {
     expect(getStatsMetadata().groups.chain.status).toBe('unavailable');
   });
 
-  test('per-sb getSuperblockBudget failure falls back to "To be determined" and does NOT abort the tick', async () => {
+  test('an unavailable current budget does not discard the rest of the snapshot', async () => {
     primeHappyRpc();
-    // First call (no-arg, current cycle) is fine; sb1..sb5 projections 2,4 fail.
-    let heightCalls = 0;
-    rpc.getSuperblockBudget.mockImplementation(async (height) => {
-      if (height === undefined) return 1_000_000;
-      heightCalls++;
-      // Fail the 2nd and 4th sb projection calls specifically.
-      if (heightCalls === 2 || heightCalls === 4) {
-        throw new Error('block height not found');
-      }
-      return 2_000_000 + height;
-    });
-
-    const res = await sysMain.tick();
-    expect(res.ok).toBe(true);
-    expect(data.budget).toBe(1_000_000);
-
-    const failedBuckets = [2, 4];
-    for (const n of [1, 2, 3, 4, 5]) {
-      if (failedBuckets.includes(n)) {
-        expect(data[`sb${n}Budget`]).toBe('To be determined');
-      } else {
-        expect(data[`sb${n}Budget`]).toBe(2_000_000 + data[`sb${n}`]);
-      }
-    }
+    rpc.getSuperblockBudget.mockRejectedValue(new Error('unavailable'));
+    expect((await sysMain.tick()).coreOk).toBe(true);
+    expect(rpc.getSuperblockBudget.mock.calls).toEqual([[]]);
+    expect(data.budget).toBe('To be determined');
   });
 
   test('CoinGecko call is issued with a timeout option (no indefinite hangs on the HTTP layer)', async () => {
@@ -542,11 +508,6 @@ describe('sysMain periodic aggregator', () => {
     // First: seed a committed snapshot with a distinct sb1 value so we can
     // detect any late-arriving overwrite.
     primeHappyRpc();
-    rpc.getGovernanceInfo.mockResolvedValueOnce({
-      lastsuperblock: 2_036_160,
-      nextsuperblock: 2_053_680,
-      proposalfee: 50,
-    });
     await sysMain.tick();
     const committedSb1 = data.sb1;
     const committedGen = sysMain.getDiagnostics().lastCommittedGen;
@@ -568,9 +529,12 @@ describe('sysMain periodic aggregator', () => {
 
     // Meanwhile: a subsequent, normal tick (gen = committedGen + 2) runs
     // to completion and commits fresh values.
+    rpc.getBlockCount.mockResolvedValueOnce(2_014_800);
     rpc.getGovernanceInfo.mockResolvedValueOnce({
-      lastsuperblock: 2_036_160,
-      nextsuperblock: 2_071_200,
+      lastsuperblock: 2_014_800,
+      nextsuperblock: 2_032_320,
+      superblockcycle: 17520,
+      superblockmaturitywindow: 1728,
       proposalfee: 99,
     });
     const freshTick = await sysMain.tick();
@@ -657,61 +621,122 @@ describe('sysMain periodic aggregator', () => {
     }
   });
 
-  test('currentBlock is pinned BEFORE the one-day-ago retry loop — a transient one-day-ago getBlockHash failure does NOT lower currentBlock (Codex round 2 P2)', async () => {
+  test.each([
+    ['mainnet', 2_100_025, 17520, 1728],
+    ['testnet', 2_100_025, 60, 20],
+    ['regtest', 2_100_025, 10, 5],
+    ['regtest', 576, 10, 5],
+    ['regtest', 100, 10, 5],
+    ['regtest', 1, 10, 5],
+  ])('%s tip %i uses the active chain headers, governance rules and budget', async (network, height, cycle, maturity) => {
     primeHappyRpc();
-    // Make the one-day-ago height lookup fail once then succeed, to force
-    // the retry loop's cursor to decrement. The chain tip must remain at
-    // 1_999_999 in the committed snapshot regardless.
-    let oneDayCall = 0;
-    rpc.getBlockHash.mockImplementation(async (h) => {
-      if (h === 1_999_999) return 'hash:tip-1';
-      if (h === 1_999_999 - 576) {
-        oneDayCall++;
-        if (oneDayCall === 1) throw new Error('transient node pause');
-        return 'hash:tip-577';
+    const now = 1_790_000_000_000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const next = (Math.floor(height / cycle) + 1) * cycle;
+      rpc.getBlockCount.mockResolvedValue(height);
+      rpc.getBlockHash.mockImplementation(async h => network + ':' + h);
+      rpc.getBlockHeader.mockImplementation(async hash => {
+        if (!hash.startsWith(network + ':')) throw new Error('Wrong chain');
+        const h = Number(hash.split(':')[1]);
+        return { height: h, time: now / 1000 - (height - h) * 150 };
+      });
+      rpc.getGovernanceInfo.mockResolvedValue({
+        lastsuperblock: next - cycle, nextsuperblock: next, superblockcycle: cycle,
+        superblockmaturitywindow: maturity, proposalfee: 50, governancebudget: 0,
+      });
+      expect((await sysMain.tick()).coreOk).toBe(true);
+      const heights = height > 576 ? [0, height, height - 576] : [0, height];
+      expect(rpc.getBlockHash.mock.calls).toEqual(heights.map(h => [h]));
+      expect(rpc.getBlockHeader.mock.calls).toEqual(heights.map(h => [network + ':' + h]));
+      expect(data.currentBlock).toBe(height);
+      expect(data.avgBlockTime).toBe(150_000);
+      expect(data.superBlockNextEpochSec).toBe(now / 1000 + (next - height) * 150);
+      expect(data.votingDeadlineDate).toBe(moment(now + (next - height - maturity) * 150_000)
+        .format('MMMM Do YYYY, h:mm:ss a'));
+      expect(rpc.getSuperblockBudget).not.toHaveBeenCalled();
+      expect(data.budget).toBe(0);
+      const response = await request(statsApp).get('/mnstats').expect(200);
+      const stats = response.body.stats.superblock_stats;
+      expect(stats.next_superblock).toBe('SB' + next / cycle + ' - ' + next);
+      for (let i = 1; i <= 5; i++) {
+        const block = next + i * cycle;
+        expect(stats['sb' + i]).toBe('SB' + block / cycle + ' - ' + block);
+        expect(stats['sb' + i + 'Budget']).toBe('To be determined');
+        expect(stats['sb' + i + 'Date']).toBe(moment(now + (block - height) * 150_000).format('MMMM Do YYYY'));
       }
-      return `hash:${h}`;
-    });
-
-    const res = await sysMain.tick();
-    expect(res.ok).toBe(true);
-    expect(data.currentBlock).toBe(1_999_999);
-    // And sb1..sb5 projections are consistent with the pinned head.
-    for (const n of [1, 2, 3, 4, 5]) {
-      expect(data[`sb${n}`]).toBe(2_053_680 + 17520 * n);
+    } finally {
+      clock.mockRestore();
     }
   });
 
-  test('a single projected-sb budget RPC that hangs is bounded by SB_BUDGET_TIMEOUT_MS and does not prevent commit (Codex round 2 P1)', async () => {
+  test('one failed historical lookup keeps the last snapshot until the next tick', async () => {
+    primeHappyRpc();
+    rpc.getBlockCount.mockResolvedValue(620);
+    rpc.getGovernanceInfo.mockResolvedValue({
+      lastsuperblock: 620, nextsuperblock: 630, superblockcycle: 10,
+      superblockmaturitywindow: 5, proposalfee: 50,
+    });
+    expect((await sysMain.tick()).coreOk).toBe(true);
+    const previous = getStatsMetadata().groups.chain;
+    rpc.getBlockHash.mockClear().mockImplementation(async h => {
+      if (h === 44) throw new Error('unavailable anchor');
+      return 'hash:' + h;
+    });
+    expect((await sysMain.tick()).coreOk).toBe(false);
+    expect(rpc.getBlockHash.mock.calls).toEqual([[0], [620], [44]]);
+    expect(getStatsMetadata().groups.chain).toEqual({ ...previous, status: 'stale' });
+    expect(data.currentBlock).toBe(620);
+    expect(sysMain.getDiagnostics().currentTickMs).toBe(sysMain.BASE_TICK_MS * 2);
+    rpc.getBlockHash.mockImplementation(async h => 'hash:' + h);
+    expect((await sysMain.tick()).coreOk).toBe(true);
+    expect(getStatsMetadata().groups.chain.status).toBe('ready');
+  });
+
+  test.each([{ height: 1 }, { confirmations: -1 }, { time: 0 }])(
+    'does not use a missing or disconnected historical header %p',
+    async invalid => {
+      primeHappyRpc();
+      rpc.getBlockHeader.mockResolvedValueOnce({ height: 0, time: 1_456_832_400, ...invalid });
+      expect((await sysMain.tick()).coreOk).toBe(false);
+      expect(rpc.getBlockHash.mock.calls).toEqual([[0]]);
+      expect(getStatsMetadata().groups.chain.status).toBe('unavailable');
+    }
+  );
+
+  test.each([0, -1, 1.5, null])('unavailable tip %p never requests a negative height', async height => {
+    primeHappyRpc();
+    rpc.getBlockCount.mockResolvedValue(height);
+    expect((await sysMain.tick()).coreOk).toBe(false);
+    expect(rpc.getBlockHash).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { superblockcycle: 0 }, { superblockmaturitywindow: undefined },
+    { superblockmaturitywindow: 17521 }, { nextsuperblock: 1_997_280 },
+    { lastsuperblock: 2_014_800, nextsuperblock: 2_032_320 },
+  ])('inconsistent governance timing %p cannot replace a good snapshot', async override => {
+    primeHappyRpc();
+    expect((await sysMain.tick()).coreOk).toBe(true);
+    rpc.getGovernanceInfo.mockResolvedValue({
+      lastsuperblock: 1_997_280, nextsuperblock: 2_014_800, superblockcycle: 17520,
+      superblockmaturitywindow: 1728, proposalfee: 50, ...override,
+    });
+    expect((await sysMain.tick()).coreOk).toBe(false);
+    expect(getStatsMetadata().groups.governance.status).toBe('stale');
+    expect(data.nextSuperBlock).toBe(2_014_800);
+  });
+
+  test('a hung fallback budget does not prevent publication or trigger future-height queries', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'queueMicrotask', 'nextTick'] });
     try {
       primeHappyRpc();
-      // sb2 hangs forever; sb1/sb3/sb4/sb5 resolve fine.
-      let heightCalls = 0;
-      rpc.getSuperblockBudget.mockImplementation((height) => {
-        if (height === undefined) return Promise.resolve(1_000_000);
-        heightCalls++;
-        if (heightCalls === 2) return new Promise(() => {}); // hang
-        return Promise.resolve(2_000_000 + height);
-      });
-
-      const tickPromise = sysMain.tick();
-      // Let the tick's awaits progress past the non-hanging work and queue
-      // the withTimeout race for the stuck sb2 call.
-      for (let i = 0; i < 20; i++) await Promise.resolve();
-      // Advance fake time past the per-sb timeout so the race rejects.
-      jest.advanceTimersByTime(sysMain.SB_BUDGET_TIMEOUT_MS + 100);
-      // Drain the resulting microtasks.
-      for (let i = 0; i < 20; i++) await Promise.resolve();
-
-      const res = await tickPromise;
-      expect(res.ok).toBe(true);
-      // sb2 falls back, the rest commit.
-      expect(data.sb2Budget).toBe('To be determined');
-      expect(data.sb1Budget).toBe(2_000_000 + data.sb1);
-      expect(data.sb3Budget).toBe(2_000_000 + data.sb3);
-      // And the main payload landed too.
-      expect(data.budget).toBe(1_000_000);
+      rpc.getSuperblockBudget.mockReturnValue(new Promise(() => {}));
+      const pending = sysMain.tick();
+      await jest.advanceTimersByTimeAsync(sysMain.SB_BUDGET_TIMEOUT_MS + 100);
+      expect((await pending).ok).toBe(true);
+      expect(rpc.getSuperblockBudget.mock.calls).toEqual([[]]);
+      expect(data.budget).toBe('To be determined');
       expect(data.mnEnabled).toBe(1_450);
     } finally {
       jest.useRealTimers();

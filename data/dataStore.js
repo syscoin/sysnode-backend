@@ -24,6 +24,8 @@ module.exports = {
     // Superblock details
     lastSuperBlock: 0,
     nextSuperBlock: 0,
+    superBlockCycle: 0,
+    superBlockMaturityWindow: 0,
     proposalFee: 0,
     budget: 0,
     superBlockNextDate: 0,
