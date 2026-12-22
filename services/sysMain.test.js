@@ -729,18 +729,21 @@ describe('sysMain periodic aggregator', () => {
       expect(data.currentBlock).toBe(height);
       expect(data.avgBlockTime).toBe(150_000);
       expect(data.superBlockNextEpochSec).toBe(now / 1000 + (next - height) * 150);
-      expect(data.votingDeadlineDate).toBe(moment(now + (next - height - maturity) * 150_000)
+      expect(data.votingDeadlineDate).toBe(moment.utc(now + (next - height - maturity) * 150_000)
         .format('MMMM Do YYYY, h:mm:ss a'));
       expect(rpc.getSuperblockBudget).not.toHaveBeenCalled();
       expect(data.budget).toBe(0);
       const response = await request(statsApp).get('/mnstats').expect(200);
       const stats = response.body.stats.superblock_stats;
+      expect(stats.voting_deadline_epoch_sec).toBe(now / 1000 + (next - height - maturity) * 150);
+      expect(stats.superblock_date).toBe(moment.unix(stats.superblock_next_epoch_sec).utc().format('MMMM Do YYYY, h:mm:ss a'));
+      expect(stats.voting_deadline).toBe(moment.unix(stats.voting_deadline_epoch_sec).utc().format('MMMM Do YYYY, h:mm:ss a'));
       expect(stats.next_superblock).toBe('SB' + next / cycle + ' - ' + next);
       for (let i = 1; i <= 5; i++) {
         const block = next + i * cycle;
         expect(stats['sb' + i]).toBe('SB' + block / cycle + ' - ' + block);
         expect(stats['sb' + i + 'Budget']).toBe('To be determined');
-        expect(stats['sb' + i + 'Date']).toBe(moment(now + (block - height) * 150_000).format('MMMM Do YYYY'));
+        expect(stats['sb' + i + 'Date']).toBe(moment.utc(now + (block - height) * 150_000).format('MMMM Do YYYY'));
       }
     } finally {
       clock.mockRestore();

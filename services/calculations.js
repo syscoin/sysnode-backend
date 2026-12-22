@@ -118,6 +118,9 @@ function calculations() {
   const epoch = hasStatsValue("chain")
     ? numeric("governance", "superBlockNextEpochSec", { integer: true })
     : null;
+  const deadline = hasStatsValue("chain")
+    ? numeric("governance", "votingDeadlineEpochSec", { integer: true })
+    : null;
   const subVersion = text("chain", "subVersion");
   const priceChange = numeric("market", "priceChange", { signed: true });
   return {
@@ -183,6 +186,7 @@ function calculations() {
       superblock_date: governanceDate("superBlockNextDate"),
       superblock_next_epoch_sec: epoch !== null && epoch > 0 ? epoch : null,
       voting_deadline: governanceDate("votingDeadlineDate"),
+      voting_deadline_epoch_sec: deadline !== null && deadline > 0 ? deadline : null,
       sb1: blockLabel("sb1"),
       sb2: blockLabel("sb2"),
       sb3: blockLabel("sb3"),

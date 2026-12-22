@@ -170,7 +170,7 @@ async function fetchChainHead() {
     version: network.version,
     subVersion: network.subversion,
     protocol: network.protocolversion,
-    date: moment(genesis.time * 1000).format("MMMM Do YYYY, h:mm:ss a"),
+    date: moment.utc(genesis.time * 1000).format("MMMM Do YYYY, h:mm:ss a"),
     currentBlock,
     tipHash: tip.hash,
     blockSubsidySats: await subsidyAtTip(rpc, tip.hash, currentBlock),
@@ -208,7 +208,7 @@ function projectedSuperblocks({ nextSuperBlock, superBlockCycle, currentBlock, a
     out[`sb${n}`] = block;
     out[`sb${n}EstDate`] = avgBlockTime === null
       ? null
-      : moment(now + (block - currentBlock) * avgBlockTime).format("MMMM Do YYYY");
+      : moment.utc(now + (block - currentBlock) * avgBlockTime).format("MMMM Do YYYY");
     // getsuperblockbudget rejects heights beyond the active chain.
     out[`sb${n}Budget`] = "To be determined";
   }
@@ -253,13 +253,15 @@ async function fetchCoreData() {
   next.superBlockNextDate = null;
   next.superBlockNextEpochSec = null;
   next.votingDeadlineDate = null;
+  next.votingDeadlineEpochSec = null;
   if (next.avgBlockTime !== null) {
     const diffBlock = next.nextSuperBlock - next.currentBlock;
     const sbDate = now + diffBlock * next.avgBlockTime;
-    next.superBlockNextDate = moment(sbDate).format("MMMM Do YYYY, h:mm:ss a");
+    next.superBlockNextDate = moment.utc(sbDate).format("MMMM Do YYYY, h:mm:ss a");
     next.superBlockNextEpochSec = Math.floor(sbDate / 1000);
     const voteDeadlineDate = sbDate - next.superBlockMaturityWindow * next.avgBlockTime;
-    next.votingDeadlineDate = moment(voteDeadlineDate).format("MMMM Do YYYY, h:mm:ss a");
+    next.votingDeadlineEpochSec = Math.floor(voteDeadlineDate / 1000);
+    next.votingDeadlineDate = moment.utc(voteDeadlineDate).format("MMMM Do YYYY, h:mm:ss a");
   }
 
   Object.assign(next, projectedSuperblocks(next, now));

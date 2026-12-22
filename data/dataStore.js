@@ -33,6 +33,7 @@ module.exports = {
     superBlockNextDate: 0,
     superBlockNextEpochSec: 0,
     votingDeadlineDate: 0,
+    votingDeadlineEpochSec: null,
     sb1: 0,
     sb2: 0,
     sb3: 0,
