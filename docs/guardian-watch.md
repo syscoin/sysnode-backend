@@ -23,6 +23,15 @@ No deployment or public genesis is selected here. The legacy recovery registry i
 
 ## Operation
 
+For the fresh 5757 deployment the watcher accepts the minimal proxy for
+`0x70b7426e91eeecda5f91dccd43165d074a93e6ce` with implementation runtime
+Keccak-256 `0x595a11f9aae5625bc7f056e1477775dc956e6c35fca523e258021af91eb201f9`.
+The fixture in `tests/fixtures/guardian-v33.hex` is the deployed runtime of
+`contracts/yul/pali/PaliFrameAccount.yul` at Server `6d250763` built with
+solc 0.8.28, strict assembly, optimization and Cancun. Compare it with
+`eth_getCode` at the registered implementation before enabling watches.
+A first-use account can be enrolled after deployment.
+
 A five-second poll reads one head for all watches. With no watches it reads nothing. Enrollment checks the proxy, implementation and account state at a canonical block hash. When recovery is installed it verifies the module runtime and reads the proposal, expiry and spending-key requirement at that same block. A live proposal log carries only its opening time. The scanner never guesses the expiry or polls accounts for policy changes. If that block is replaced, the scanner repeats the check once per affected address at the replacement height before advancing. This preserves both an unexpired recovery request and a pending payment or active freeze without importing historical activity. If a fork removes the deployment itself, there is no active request at that height. The existing watch still listens for future activity at that address. New enrollments require a deployed proxy.
 
 The scanner checks block continuity, skips negative derived log blooms and reads candidate receipts by block hash. A missing or zero bloom on a nonempty block requires receipt reads. It relies on the paired Server to return complete canonical headers and receipts, including the surviving Frame logs. Never point this service at an endpoint that synthesizes or drops logs. A filter notification alone cannot establish completeness.
