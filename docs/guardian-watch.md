@@ -24,10 +24,11 @@ No deployment or public genesis is selected here. The legacy recovery registry i
 ## Operation
 
 For the fresh 5757 deployment the watcher accepts the minimal proxy for
-`0x70b7426e91eeecda5f91dccd43165d074a93e6ce` with implementation runtime
-Keccak-256 `0x595a11f9aae5625bc7f056e1477775dc956e6c35fca523e258021af91eb201f9`.
-The fixture in `tests/fixtures/guardian-v33.hex` is the deployed runtime of
-`contracts/yul/pali/PaliFrameAccount.yul` at Server `6d250763` built with
+`0x71e9258f6075db445bb4efef14c1336610e0d0c3` with implementation runtime
+Keccak-256 `0xbfb53b6376b6c3891b8a39711240d0b11e3480fde15030f891170ad223f10ab6`.
+The fixture in `tests/fixtures/guardian-v33.hex` contains the runtime compiled from
+`contracts/yul/pali/PaliFrameAccount.yul` in Server #448 (source SHA-256
+`f14e56af30a274eef56dddf2a51c12f9d188fd23c3afa9a1ff265311bbcbcd2e`) with
 solc 0.8.28, strict assembly, optimization and Cancun. Compare it with
 `eth_getCode` at the registered implementation before enabling watches.
 A first-use account can be enrolled after deployment.
