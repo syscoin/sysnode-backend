@@ -138,15 +138,17 @@ async function fetchChainHead() {
 
   const genesis = await headerTime(0);
   const tip = await headerTime(currentBlock);
-  const intervals = Math.min(currentBlock, BLOCK_SAMPLE);
-  const start = currentBlock === intervals ? genesis : await headerTime(currentBlock - intervals);
+  // Genesis may predate the first mined block by years on a fresh network.
+  // Only intervals between mined headers measure the current production rate.
+  const intervals = Math.min(currentBlock - 1, BLOCK_SAMPLE);
+  const start = intervals === 0 ? tip : await headerTime(currentBlock - intervals);
   return {
     version: network.version,
     subVersion: network.subversion,
     protocol: network.protocolversion,
     date: moment(genesis * 1000).format("MMMM Do YYYY, h:mm:ss a"),
     currentBlock,
-    avgBlockTime: ((tip - start) * 1000) / intervals,
+    avgBlockTime: tip > start ? ((tip - start) * 1000) / intervals : null,
   };
 }
 
@@ -178,7 +180,9 @@ function projectedSuperblocks({ nextSuperBlock, superBlockCycle, currentBlock, a
   for (let n = 1; n <= 5; n++) {
     const block = nextSuperBlock + superBlockCycle * n;
     out[`sb${n}`] = block;
-    out[`sb${n}EstDate`] = moment(now + (block - currentBlock) * avgBlockTime).format("MMMM Do YYYY");
+    out[`sb${n}EstDate`] = avgBlockTime === null
+      ? null
+      : moment(now + (block - currentBlock) * avgBlockTime).format("MMMM Do YYYY");
     // getsuperblockbudget rejects heights beyond the active chain.
     out[`sb${n}Budget`] = "To be determined";
   }
@@ -204,9 +208,6 @@ async function fetchCoreData() {
       throw new Error(`Invalid Core statistic: ${key}`);
     }
   }
-  if (!Number.isFinite(next.avgBlockTime) || next.avgBlockTime <= 0) {
-    throw new Error("Invalid Core statistic: avgBlockTime");
-  }
   // A superblock may have been mined between the tip and governance reads.
   // Keep the last good snapshot until both observations cover the same cycle.
   if (!Number.isSafeInteger(next.lastSuperBlock) || next.lastSuperBlock < 0 ||
@@ -221,18 +222,19 @@ async function fetchCoreData() {
   }
 
   const now = Date.now();
-  const diffBlock = next.nextSuperBlock - next.currentBlock;
-  const sbDate = now + diffBlock * next.avgBlockTime;
-  next.superBlockNextDate = moment(sbDate).format("MMMM Do YYYY, h:mm:ss a");
-  // Raw next-superblock epoch (UNIX seconds) for API consumers that need a
-  // numeric anchor instead of parsing the human-formatted string
-  // (e.g. the /governance/new wizard's computeProposalWindow).
-  next.superBlockNextEpochSec = Math.floor(sbDate / 1000);
-
-  const voteDeadlineDate = sbDate - next.superBlockMaturityWindow * next.avgBlockTime;
-  next.votingDeadlineDate = moment(voteDeadlineDate).format(
-    "MMMM Do YYYY, h:mm:ss a"
-  );
+  // Keep heights and the actual budget available even before we can estimate
+  // dates. Clear any forecasts left in the shared snapshot by a longer chain.
+  next.superBlockNextDate = null;
+  next.superBlockNextEpochSec = null;
+  next.votingDeadlineDate = null;
+  if (next.avgBlockTime !== null) {
+    const diffBlock = next.nextSuperBlock - next.currentBlock;
+    const sbDate = now + diffBlock * next.avgBlockTime;
+    next.superBlockNextDate = moment(sbDate).format("MMMM Do YYYY, h:mm:ss a");
+    next.superBlockNextEpochSec = Math.floor(sbDate / 1000);
+    const voteDeadlineDate = sbDate - next.superBlockMaturityWindow * next.avgBlockTime;
+    next.votingDeadlineDate = moment(voteDeadlineDate).format("MMMM Do YYYY, h:mm:ss a");
+  }
 
   Object.assign(next, projectedSuperblocks(next, now));
 

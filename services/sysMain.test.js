@@ -625,9 +625,10 @@ describe('sysMain periodic aggregator', () => {
     ['mainnet', 2_100_025, 17520, 1728],
     ['testnet', 2_100_025, 60, 20],
     ['regtest', 2_100_025, 10, 5],
+    ['regtest', 577, 10, 5],
     ['regtest', 576, 10, 5],
     ['regtest', 100, 10, 5],
-    ['regtest', 1, 10, 5],
+    ['regtest', 2, 10, 5],
   ])('%s tip %i uses the active chain headers, governance rules and budget', async (network, height, cycle, maturity) => {
     primeHappyRpc();
     const now = 1_790_000_000_000;
@@ -639,14 +640,14 @@ describe('sysMain periodic aggregator', () => {
       rpc.getBlockHeader.mockImplementation(async hash => {
         if (!hash.startsWith(network + ':')) throw new Error('Wrong chain');
         const h = Number(hash.split(':')[1]);
-        return { height: h, time: now / 1000 - (height - h) * 150 };
+        return { height: h, time: h === 0 ? 1_553_040_331 : now / 1000 - (height - h) * 150 };
       });
       rpc.getGovernanceInfo.mockResolvedValue({
         lastsuperblock: next - cycle, nextsuperblock: next, superblockcycle: cycle,
         superblockmaturitywindow: maturity, proposalfee: 50, governancebudget: 0,
       });
       expect((await sysMain.tick()).coreOk).toBe(true);
-      const heights = height > 576 ? [0, height, height - 576] : [0, height];
+      const heights = [0, height, Math.max(1, height - 576)];
       expect(rpc.getBlockHash.mock.calls).toEqual(heights.map(h => [h]));
       expect(rpc.getBlockHeader.mock.calls).toEqual(heights.map(h => [network + ':' + h]));
       expect(data.currentBlock).toBe(height);
@@ -668,6 +669,32 @@ describe('sysMain periodic aggregator', () => {
     } finally {
       clock.mockRestore();
     }
+  });
+
+  test.each([1, 2])('tip %i without a measured interval clears dates but still reports heights', async height => {
+    primeHappyRpc();
+    expect((await sysMain.tick()).coreOk).toBe(true);
+    expect(data.superBlockNextEpochSec).toBeGreaterThan(0);
+    rpc.getBlockHash.mockClear();
+    rpc.getBlockCount.mockResolvedValue(height);
+    rpc.getBlockHeader.mockImplementation(async hash => {
+      const h = Number(hash.split(':')[1]);
+      return { height: h, time: h === 0 ? 1_553_040_331 : 1_790_000_000 };
+    });
+    rpc.getGovernanceInfo.mockResolvedValue({
+      lastsuperblock: 0, nextsuperblock: 10, superblockcycle: 10,
+      superblockmaturitywindow: 5, proposalfee: 50, governancebudget: 100,
+    });
+    expect((await sysMain.tick()).coreOk).toBe(true);
+    expect(rpc.getBlockHash.mock.calls).toEqual(height === 1 ? [[0], [1]] : [[0], [2], [1]]);
+    expect(data.currentBlock).toBe(height);
+    const { body: { stats } } = await request(statsApp).get('/mnstats').expect(200);
+    expect(stats.blockchain_stats.avg_block).toBeNull();
+    expect(stats.superblock_stats).toMatchObject({
+      next_superblock: 'SB1 - 10', budget: 100, superblock_date: null,
+      superblock_next_epoch_sec: null, voting_deadline: null,
+      sb1: 'SB2 - 20', sb1Date: null, sb5Date: null,
+    });
   });
 
   test('one failed historical lookup keeps the last snapshot until the next tick', async () => {
