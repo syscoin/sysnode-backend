@@ -13,7 +13,7 @@ for application code.
 Install a reviewed copy of `host-deploy.cjs` outside both live checkouts, at
 `/home/ubuntu/.local/libexec/sysnode-deploy/host-deploy.cjs`, with private
 `config.json` beside it. Create the configured state directory as mode 0700. The
-example configuration uses Node 26.13.1, the existing PM2 applications, mainnet genesis,
+example configuration uses Node 26.15.1, the existing PM2 applications, mainnet genesis,
 public HTTPS origin and loopback backend port; verify each value before enabling.
 The host runner must be updated explicitly from reviewed source, not replaced by
 an arbitrary candidate's deployment script.
@@ -42,8 +42,8 @@ not claimed.
 
 ## Node runtime upgrades
 
-Backend development and CI use Node 26.13.1, pinned in `.nvmrc`. The host runner
-refuses Node versions below 26.13.1 or outside major 26. Staged npm commands and
+Backend development and CI use Node 26.15.1, pinned in `.nvmrc`. The host runner
+refuses Node versions below 26.15.1 or outside major 26. Staged npm commands and
 child processes put the runner's own Node directory first on `PATH` so a different
 system default cannot silently install native modules under another ABI.
 
@@ -52,11 +52,11 @@ the independently installed host runner, an existing PM2 daemon, or running apps
 Before merging an upgrade that changes the required CI job name, an operator
 must update the shared host runtime and runner in this order.
 
-1. Install and verify Node 26.13.1 and its npm on the host. The forced commands
+1. Install and verify Node 26.15.1 and its npm on the host. The forced commands
    above currently use `/usr/bin/node`; that executable must resolve to the
    supported runtime. Confirm `node --version`, `node -p process.execPath`,
    `/usr/bin/node --version`, and the runtime used by the PM2 daemon and both apps.
-2. Prepare and test fresh dependencies under Node 26.13.1. `better-sqlite3` is a
+2. Prepare and test fresh dependencies under Node 26.15.1. `better-sqlite3` is a
    native addon: do not reuse `node_modules` built for Node 20, 22 or 24. The host
    runner loads the installed backend addon for read-only database checks, so its
    current backend dependencies must also be compatible before the runner changes.
@@ -67,9 +67,9 @@ must update the shared host runtime and runner in this order.
    `data/` or restore a stale database backup as part of this upgrade.
 4. Preserve the prior host runner for rollback, then install the reviewed
    `host-deploy.cjs` outside the application checkouts. The new runner
-   requires `Jest (Node 26.13.1)` for the backend and `Jest + build (Node 26.12.1)`
-   for the existing frontend workflow. Coordinate the runner update with the
-   backend merge because the old runner rejects the new CI job name.
+   requires `Jest (Node 26.15.1)` for the backend and `Jest + build (Node 26.15.1)`
+   for the frontend workflow. Coordinate the runner update with both merges:
+   the old runner rejects the new CI job names.
 5. Check the actual restarted process runtime, read-only SQLite integrity and
    schema, both public and loopback health, and exact deployed Git revisions.
    Exercise the restricted `status` before merging. Verify backend deployment

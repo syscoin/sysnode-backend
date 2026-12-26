@@ -21,11 +21,8 @@ const {
 //   • Independent exponential backoff on Core and market failures. A market
 //     rate-limit does not slow down the normal 20s Core polling cadence, and
 //     Core failure cannot cause the price API to be hammered on every retry.
-//   • Per-sb budget failures are isolated. getSuperblockBudget() for each of
-//     sb1..sb5 is allowed to fail individually (the RPC sometimes returns
-//     "block height not found" for projections too far in the future). A
-//     per-sb failure falls back to "To be determined" and does not abort the
-//     whole tick — matching the prior fire-and-forget .catch semantics.
+//   • Core only supplies the current budget. Future superblock dates are
+//     estimates and their budgets stay unknown until Core can report them.
 //   • Watchdog-driven rescheduling. The previous setInterval kept firing
 //     every 20s even when a tick was stuck mid-call. Switching naively to
 //     "await tick(); then schedule next" reintroduces a failure mode where
@@ -41,17 +38,10 @@ const BASE_TICK_MS = 20_000;
 const MAX_BACKOFF_MS = 5 * 60_000; // 5 min ceiling
 const TICK_WATCHDOG_MS = 60_000;   // 60s hard cap per tick before forced reschedule
 const COINGECKO_TIMEOUT_MS = 10_000;
-// Per-RPC timeout for getSuperblockBudget. The SyscoinRpcClient has no
-// configurable socket timeout, so any individual call that hangs would
-// sit inside Promise.allSettled until the outer tick watchdog fires and
-// abandons the whole tick. With five projected-sb calls and a single
-// repeatedly-hanging height, every generation would get abandoned and
-// /mnstats would stop refreshing even though market/chain/governance
-// reads all succeeded. A per-call race forces each projected budget
-// lookup to fall back to "To be determined" after this deadline.
+// Bound the optional fallback on nodes which omit governancebudget.
 const SB_BUDGET_TIMEOUT_MS = 5_000;
-const SUPERBLOCK_INTERVAL = 17520; // mainnet nSuperblockCycle (kept identical to previous logic)
-const GENESIS_HASH = "00000c255f9999002258ddd4d4c86a4b758a5e2ec07e7d69b3e8e7f3fbd44b92";
+const BLOCK_SAMPLE = 576;
+const SUBSIDY_TIMEOUT_MS = 5_000;
 const CORE_GROUPS = ["chain", "node", "governance"];
 
 // Promise.race a work-promise against a timeout timer. The timer is unref'd
@@ -126,113 +116,102 @@ async function fetchMarketData() {
   return result;
 }
 
+async function subsidyAtTip(rpc, hash, height) {
+  // SYSCOIN: getblockstats reads block and undo files. Only reuse a
+  // successful observation if this is still the very same tip.
+  if (data.tipHash === hash && data.currentBlock === height &&
+      Number.isSafeInteger(data.blockSubsidySats) && data.blockSubsidySats >= 0) {
+    return data.blockSubsidySats;
+  }
+  try {
+    const stats = await withTimeout(
+      rpc.getBlockStats(hash, ["blockhash", "height", "subsidy"]).call(),
+      SUBSIDY_TIMEOUT_MS, "getBlockStats"
+    );
+    if (stats?.height === height && stats.blockhash === hash &&
+        Number.isSafeInteger(stats.subsidy) && stats.subsidy >= 0) {
+      return stats.subsidy;
+    }
+  } catch {
+    // The other network metrics remain available even if this method is
+    // disabled or block data is temporarily unavailable. Retry next tick.
+  }
+  return null;
+}
+
 async function fetchChainHead() {
-  const network = await rpcServices(client.callRpc).getNetworkInfo().call();
-  const genesis = await rpcServices(client.callRpc).getBlock(GENESIS_HASH).call();
-
-  const blockCount = await rpcServices(client.callRpc).getBlockCount().call();
-  let block = blockCount;
-  let blockHash;
-  while (block > 0) {
-    try {
-      blockHash = await rpcServices(client.callRpc).getBlockHash(block - 1).call();
-      block--;
-      break;
-    } catch {
-      block--;
-    }
+  const rpc = rpcServices(client.callRpc);
+  const network = await rpc.getNetworkInfo().call();
+  const currentBlock = await rpc.getBlockCount().call();
+  if (!Number.isSafeInteger(currentBlock) || currentBlock < 1) {
+    throw new Error("No block interval available at the Core tip");
   }
-  const blockData = await rpcServices(client.callRpc).getBlock(blockHash).call();
-  const nowTime = blockData.time;
-  // Pin the chain-head height BEFORE the one-day-ago retry below. The
-  // original pre-refactor implementation wrote `data.currentBlock = block`
-  // at exactly this point, so a later failure in the one-day-ago loop
-  // (which also decrements `block`) never polluted currentBlock. The
-  // refactor returns this at the end of the function, so we must capture
-  // the head here to preserve that invariant — otherwise a transient
-  // getBlockHash failure would lower currentBlock and skew
-  // superBlockNextEpochSec / voting-deadline math in the committed
-  // snapshot (Codex round 2 P2).
-  const currentBlock = block;
 
-  const oneDayAgoBlock = currentBlock - 576;
-  let hashOneDayAgo;
-  // Separate retry cursor so decrements here never affect currentBlock.
-  let cursor = currentBlock;
-  while (cursor > 0) {
-    try {
-      hashOneDayAgo = await rpcServices(client.callRpc).getBlockHash(oneDayAgoBlock).call();
-      break;
-    } catch {
-      cursor--;
+  // Headers remain available on pruned nodes. Retry a missing sample on the
+  // next scheduled tick so an outage cannot trigger a height-sized RPC loop.
+  async function sampleHeader(height) {
+    const hash = await rpc.getBlockHash(height).call();
+    if (!hash) throw new Error(`Missing Core block hash at height ${height}`);
+    const header = await rpc.getBlockHeader(hash).call();
+    if (!Number.isSafeInteger(header?.time) || header.time <= 0 ||
+        header.height !== height || header.confirmations < 0) {
+      throw new Error(`Invalid Core header at height ${height}`);
     }
+    return { hash, time: header.time };
   }
-  const blockOneDayAgo = await rpcServices(client.callRpc).getBlock(hashOneDayAgo).call();
-  const diff = nowTime - blockOneDayAgo.time;
 
+  const genesis = await sampleHeader(0);
+  const tip = await sampleHeader(currentBlock);
+  // Genesis may predate the first mined block by years on a fresh network.
+  // Only intervals between mined headers measure the current production rate.
+  const intervals = Math.min(currentBlock - 1, BLOCK_SAMPLE);
+  const start = intervals === 0 ? tip : await sampleHeader(currentBlock - intervals);
   return {
     version: network.version,
     subVersion: network.subversion,
     protocol: network.protocolversion,
-    date: moment(genesis.time * 1000).format("MMMM Do YYYY, h:mm:ss a"),
+    date: moment.utc(genesis.time * 1000).format("MMMM Do YYYY, h:mm:ss a"),
     currentBlock,
-    avgBlockTime: (diff * 1000) / 576,
+    tipHash: tip.hash,
+    blockSubsidySats: await subsidyAtTip(rpc, tip.hash, currentBlock),
+    avgBlockTime: tip.time > start.time ? ((tip.time - start.time) * 1000) / intervals : null,
   };
 }
 
 async function fetchGovernance() {
-  const gov = await rpcServices(client.callRpc).getGovernanceInfo().call();
-  let budget;
-  try {
-    budget = await rpcServices(client.callRpc).getSuperblockBudget().call();
-  } catch {
-    budget = "To be determined";
+  const rpc = rpcServices(client.callRpc);
+  const gov = await rpc.getGovernanceInfo().call();
+  let budget = gov.governancebudget;
+  if (budget == null) {
+    try {
+      budget = await withTimeout(
+        rpc.getSuperblockBudget().call(), SB_BUDGET_TIMEOUT_MS, "getSuperblockBudget"
+      );
+    } catch {
+      budget = null;
+    }
   }
   return {
     lastSuperBlock: gov.lastsuperblock,
     nextSuperBlock: gov.nextsuperblock,
+    superBlockCycle: gov.superblockcycle,
+    superBlockMaturityWindow: gov.superblockmaturitywindow,
     proposalFee: gov.proposalfee,
-    budget,
+    budget: Number.isFinite(budget) && budget >= 0 ? budget : "To be determined",
   };
 }
 
-async function fetchProjectedSuperblocks({ nextSuperBlock, currentBlock, avgBlockTime }) {
-  const projections = [1, 2, 3, 4, 5].map((n) => ({
-    n,
-    block: nextSuperBlock + SUPERBLOCK_INTERVAL * n,
-  }));
-
-  // Allow per-sb budget calls to fail independently — matches the prior
-  // .catch(() => "To be determined") semantics — without aborting the whole
-  // tick and throwing away the rest of the atomic payload. Each call is
-  // also raced against SB_BUDGET_TIMEOUT_MS: without this, a single
-  // perpetually-hanging projected-block RPC (remember: SyscoinRpcClient has
-  // no configurable socket timeout) would starve every future tick out of
-  // ever reaching atomic commit — the outer watchdog would fire, abandon
-  // the tick, and the next tick would hit the same hang. This way a stuck
-  // projection falls back to "To be determined" within a bounded window
-  // and the rest of the payload still commits (Codex round 2 P1).
-  const budgetResults = await Promise.allSettled(
-    projections.map((p) =>
-      withTimeout(
-        rpcServices(client.callRpc).getSuperblockBudget(p.block).call(),
-        SB_BUDGET_TIMEOUT_MS,
-        `getSuperblockBudget(${p.block})`
-      )
-    )
-  );
-
+function projectedSuperblocks({ nextSuperBlock, superBlockCycle, currentBlock, avgBlockTime }, now) {
   const out = {};
-  projections.forEach((p, i) => {
-    out[`sb${p.n}`] = p.block;
-    out[`sb${p.n}EstDate`] = moment(
-      Date.now() + (p.block - currentBlock) * avgBlockTime
-    ).format("MMMM Do YYYY");
-    out[`sb${p.n}Budget`] =
-      budgetResults[i].status === "fulfilled"
-        ? budgetResults[i].value
-        : "To be determined";
-  });
+  for (let n = 1; n <= 5; n++) {
+    const block = nextSuperBlock + superBlockCycle * n;
+    out[`sb${n}`] = block;
+    out[`sb${n}EstDate`] = avgBlockTime === null
+      ? null
+      : moment.utc(now + (block - currentBlock) * avgBlockTime).format("MMMM Do YYYY");
+    // getsuperblockbudget rejects heights beyond the active chain.
+    out[`sb${n}Budget`] = "To be determined";
+  }
   return out;
 }
 
@@ -250,43 +229,42 @@ async function fetchCoreData() {
   Object.assign(next, await fetchChainHead());
   Object.assign(next, await fetchGovernance());
 
-  for (const key of ["version", "protocol", "currentBlock", "nextSuperBlock"]) {
+  for (const key of ["version", "protocol", "nextSuperBlock", "superBlockCycle", "superBlockMaturityWindow"]) {
     if (!Number.isSafeInteger(next[key]) || next[key] <= 0) {
       throw new Error(`Invalid Core statistic: ${key}`);
     }
   }
-  if (!Number.isFinite(next.avgBlockTime) || next.avgBlockTime <= 0) {
-    throw new Error("Invalid Core statistic: avgBlockTime");
+  // A superblock may have been mined between the tip and governance reads.
+  // Keep the last good snapshot until both observations cover the same cycle.
+  if (!Number.isSafeInteger(next.lastSuperBlock) || next.lastSuperBlock < 0 ||
+      next.lastSuperBlock > next.currentBlock || next.nextSuperBlock <= next.currentBlock ||
+      next.superBlockMaturityWindow > next.superBlockCycle ||
+      next.nextSuperBlock % next.superBlockCycle !== 0 ||
+      (next.lastSuperBlock > 0 && next.lastSuperBlock + next.superBlockCycle !== next.nextSuperBlock)) {
+    throw new Error("Inconsistent Core governance window");
   }
-  for (const key of ["lastSuperBlock", "proposalFee"]) {
-    if (!Number.isFinite(next[key]) || next[key] < 0) {
-      throw new Error(`Invalid Core statistic: ${key}`);
-    }
+  if (!Number.isFinite(next.proposalFee) || next.proposalFee < 0) {
+    throw new Error("Invalid Core statistic: proposalFee");
   }
 
-  const diffBlock = next.nextSuperBlock - next.currentBlock;
-  const sbDate = Date.now() + diffBlock * next.avgBlockTime;
-  next.superBlockNextDate = moment(sbDate).format("MMMM Do YYYY, h:mm:ss a");
-  // Raw next-superblock epoch (UNIX seconds) for API consumers that need a
-  // numeric anchor instead of parsing the human-formatted string
-  // (e.g. the /governance/new wizard's computeProposalWindow).
-  next.superBlockNextEpochSec = Math.floor(sbDate / 1000);
+  const now = Date.now();
+  // Keep heights and the actual budget available even before we can estimate
+  // dates. Clear any forecasts left in the shared snapshot by a longer chain.
+  next.superBlockNextDate = null;
+  next.superBlockNextEpochSec = null;
+  next.votingDeadlineDate = null;
+  next.votingDeadlineEpochSec = null;
+  if (next.avgBlockTime !== null) {
+    const diffBlock = next.nextSuperBlock - next.currentBlock;
+    const sbDate = now + diffBlock * next.avgBlockTime;
+    next.superBlockNextDate = moment.utc(sbDate).format("MMMM Do YYYY, h:mm:ss a");
+    next.superBlockNextEpochSec = Math.floor(sbDate / 1000);
+    const voteDeadlineDate = sbDate - next.superBlockMaturityWindow * next.avgBlockTime;
+    next.votingDeadlineEpochSec = Math.floor(voteDeadlineDate / 1000);
+    next.votingDeadlineDate = moment.utc(voteDeadlineDate).format("MMMM Do YYYY, h:mm:ss a");
+  }
 
-  const voteDeadlineBlock = next.nextSuperBlock - 1728;
-  const voteDeadlineDate =
-    Date.now() + (voteDeadlineBlock - next.currentBlock) * next.avgBlockTime;
-  next.votingDeadlineDate = moment(voteDeadlineDate).format(
-    "MMMM Do YYYY, h:mm:ss a"
-  );
-
-  Object.assign(
-    next,
-    await fetchProjectedSuperblocks({
-      nextSuperBlock: next.nextSuperBlock,
-      currentBlock: next.currentBlock,
-      avgBlockTime: next.avgBlockTime,
-    })
-  );
+  Object.assign(next, projectedSuperblocks(next, now));
 
   Object.assign(next, await fetchMasternodeCount());
   if (!Number.isSafeInteger(next.mnTotal) || next.mnTotal < 0 ||

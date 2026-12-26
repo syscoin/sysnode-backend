@@ -21,13 +21,15 @@ const happy = {
   subVersion: "/Syscoin Core:5.0.8.2/",
   protocol: 70022,
   currentBlock: 1999999,
+  blockSubsidySats: 6_702_877_373,
   date: "March 1st 2016",
   avgBlockTime: 150000,
   mnTotal: 1500,
   mnEnabled: 1450,
   poseBanned: 50,
-  lastSuperBlock: 2036160,
-  nextSuperBlock: 2053680,
+  lastSuperBlock: 1997280,
+  nextSuperBlock: 2014800,
+  superBlockCycle: 17520,
   proposalFee: 50,
   budget: 927712,
   superBlockNextDate: "November 1st 2026",
@@ -85,10 +87,10 @@ test("cold host fixture returns unknown, not fabricated zero prices/counts or in
   safe(result);
 });
 
-test("valid happy-path amounts and reward formulas remain unchanged", () => {
+test("all currencies use the current integer Sentry payout", () => {
   prime();
   const result = calculations();
-  const reward = (52.91745294 * 24 * 24 * 365) / 1450;
+  const reward = (50.27158029 * 24 * 24 * 365) / 1450;
   const expectedIncome = (yearly) => ({
     usd: Object.fromEntries(
       [
@@ -132,10 +134,10 @@ test("valid happy-path amounts and reward formulas remain unchanged", () => {
   });
   expect(result.income_stats).toEqual(expectedIncome(reward));
   expect(result.income_stats_seniority_one_year).toEqual(
-    expectedIncome((52.91745294 * 1.35 * 24 * 24 * 365) / 1450)
+    expectedIncome((67.86663339 * 24 * 24 * 365) / 1450)
   );
   expect(result.income_stats_seniority_two_year).toEqual(
-    expectedIncome((52.91745294 * 2 * 24 * 24 * 365) / 1450)
+    expectedIncome((50.27158029 * 2 * 24 * 24 * 365) / 1450)
   );
   expect(result.price_stats.price_change).toBe("-1.2300%");
   expect(result.blockchain_stats).toEqual({
@@ -152,6 +154,46 @@ test("valid happy-path amounts and reward formulas remain unchanged", () => {
   safe(result);
 });
 
+test.each([
+  [1_841_699, 7_055_660_392, 5_291_745_294],
+  [1_841_700, 6_702_877_373, 5_027_158_029],
+  [2_051_939, 6_702_877_373, 5_027_158_029],
+  [2_051_940, 6_367_733_505, 4_775_800_128],
+  [2_262_179, 6_367_733_505, 4_775_800_128],
+  [2_262_180, 6_049_346_830, 4_537_010_122],
+  [2_472_419, 6_049_346_830, 4_537_010_122],
+  [2_472_420, 5_746_879_489, 4_310_159_616],
+  [1_000, 0, 527_500_000],
+  [1_100, 10, 527_500_000],
+])("matches Core before and after reductions and at the floor at %i", (height, subsidy, paid) => {
+  prime();
+  Object.assign(data, { currentBlock: height, blockSubsidySats: subsidy, mnEnabled: 2_110 });
+  const report = calculations();
+  const annual = (paid / 100_000_000 * 210_240) / 2_110;
+  expect(report.income_stats.sys.yearly).toBe(annual.toFixed(2) + " SYS");
+  expect(report.mn_stats.roi).toBe((annual / 1000).toFixed(2) + "%");
+});
+
+test("mainnet block 2364140, zero fees and 2110 enabled Sentries", () => {
+  prime();
+  Object.assign(data, { currentBlock: 2_364_140, blockSubsidySats: 6_049_346_830, mnEnabled: 2_110 });
+  const report = calculations();
+  expect(report.mn_stats).toMatchObject({ roi: "4.52%", roi_one: "6.10%", roi_two: "9.04%" });
+  expect(report.income_stats.sys.yearly).toBe("4520.67 SYS");
+  expect(report.income_stats_seniority_one_year.sys.yearly).toBe("6102.90 SYS");
+  expect(report.income_stats_seniority_two_year.sys.yearly).toBe("9041.34 SYS");
+});
+
+test("missing subsidy does not fabricate a zero or a previous rate", () => {
+  prime();
+  data.blockSubsidySats = null;
+  const report = calculations();
+  expect(report.mn_stats).toMatchObject({ roi: null, roi_one: null, roi_two: null });
+  for (const key of ["income_stats", "income_stats_seniority_one_year", "income_stats_seniority_two_year"]) {
+    expect(leaves(report[key]).every(value => value === null)).toBe(true);
+  }
+});
+
 test("market cold failure leaves valid Core data and native rewards usable", () => {
   prime(["chain", "node", "governance"]);
   const result = calculations();
@@ -160,7 +202,7 @@ test("market cold failure leaves valid Core data and native rewards usable", () 
   expect(result.mn_stats.coins_percent_locked).toBeNull();
   expect(result.mn_stats.masternode_price_usd).toBeNull();
   expect(result.blockchain_stats.connections).toBe("1,999,999");
-  expect(result.superblock_stats.next_superblock).not.toBeNull();
+  expect(result.superblock_stats.next_superblock).toBe("SB115 - 2014800");
   expect(leaves(result.price_stats).every((value) => value === null)).toBe(
     true
   );
