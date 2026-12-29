@@ -206,6 +206,17 @@ describe('drafts CRUD', () => {
     expect(res.body.error).toBe('csrf_missing');
   });
 
+  test('draft epochs accept clearing but reject non-scalar timestamps', async () => {
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const create = body => agent.post('/gov/proposals/drafts').set('X-CSRF-Token', csrf).send(body);
+    const bad = await create({ startEpoch: [2000000000] });
+    expect(bad.status).toBe(400);
+    expect(bad.body.issues[0].field).toBe('start_epoch');
+    const good = await create({ start_epoch: null, endEpoch: '2000000000' });
+    expect(good.status).toBe(201);
+    expect(good.body.draft).toMatchObject({ startEpoch: null, endEpoch: 2000000000 });
+  });
+
   test('create draft persists fields and returns 201', async () => {
     const { agent, csrf } = await loggedInAgent(ctx);
     const res = await agent
@@ -626,6 +637,48 @@ describe('POST /gov/proposals/prepare', () => {
 
   afterEach(() => {
     if (ctx) ctx.db.close();
+  });
+
+  test('invalid epoch shapes return field errors and a corrected proposal still prepares', async () => {
+    const check = jest.fn(async () => ({ result: { 'Object status': 'OK' } }));
+    ctx = buildApp({ gObjectCheck: check });
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const prepare = body => agent.post('/gov/proposals/prepare').set('X-CSRF-Token', csrf).send(body);
+    const valid = validProposalBody();
+    for (const [field, alias, value] of [
+      ['startEpoch', 'start_epoch', [valid.startEpoch]],
+      ['endEpoch', 'end_epoch', {}],
+      ['endEpoch', 'end_epoch', { toString: null }],
+      ['startEpoch', 'start_epoch', true],
+    ]) {
+      const body = { ...valid, [alias]: value };
+      delete body[field];
+      const res = await prepare(body);
+      expect(res.status).toBe(400);
+      expect(res.body.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ field: alias, code: 'epoch_missing' }),
+      ]));
+    }
+    expect(check).not.toHaveBeenCalled();
+    const corrected = await prepare({ ...valid, startEpoch: String(valid.startEpoch) });
+    expect(corrected.status).toBe(201);
+    expect(check).toHaveBeenCalledTimes(1);
+  });
+
+  test('unexpected preparation errors reach Express before any RPC or write', async () => {
+    ctx = buildApp();
+    ctx.app.use((_err, _req, res, _next) => res.status(500).json({ error: 'internal' }));
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const spy = jest.spyOn(require('../lib/proposalValidate'), 'canonicalize')
+      .mockImplementationOnce(() => { throw new Error('test failure'); });
+    try {
+      const result = await agent.post('/gov/proposals/prepare')
+        .set('X-CSRF-Token', csrf).send(validProposalBody());
+      expect(result.status).toBe(500);
+      expect(result.body).toEqual({ error: 'internal' });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test('happy path: creates submission, returns hash/canonical/fee', async () => {
