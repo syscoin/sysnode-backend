@@ -93,6 +93,12 @@ const DEFAULT_MAX_PAYMENT_COUNT = 60;
 // and hoisting them out would just add indirection.
 // ---------------------------------------------------------------------
 
+// Express 4 forwards synchronous exceptions but does not observe rejected
+// promises. Include preparation and serialization in the same error boundary.
+function asyncHandler(handler) {
+  return (req, res, next) => handler(req, res).catch(next);
+}
+
 // Accept a body shape with either camelCase (what the wizard sends)
 // or snake_case (what the canonicalizer expects). Normalize to the
 // snake_case form `proposalValidate` wants. We keep this tolerant on
@@ -316,11 +322,19 @@ function normalizeDraftPatch(body, maxPaymentCount) {
     patch.payment_count = n;
   }
 
-  if (f.startEpoch !== undefined) {
-    patch.start_epoch = f.startEpoch === null ? null : Math.trunc(Number(f.startEpoch));
-  }
-  if (f.endEpoch !== undefined) {
-    patch.end_epoch = f.endEpoch === null ? null : Math.trunc(Number(f.endEpoch));
+  for (const [field, value] of [['start_epoch', f.startEpoch], ['end_epoch', f.endEpoch]]) {
+    if (value === undefined) continue;
+    const epoch = proposalValidate.normalizeEpoch(value);
+    if (value !== null && epoch === null) {
+      const err = new Error('invalid epoch');
+      err.status = 400;
+      err.body = {
+        error: 'validation_failed',
+        issues: [{ field, code: 'epoch_missing', message: 'A valid time is required.' }],
+      };
+      throw err;
+    }
+    patch[field] = epoch;
   }
   return patch;
 }
@@ -569,7 +583,7 @@ function createGovProposalsRouter({
   // call /prepare on refresh; we don't want to strand half-complete
   // rows every time.
   // -----------------------------------------------------------------
-  router.post('/prepare', async (req, res) => {
+  router.post('/prepare', asyncHandler(async (req, res) => {
     const userId = req.user.id;
     const body = req.body || {};
     const f = readProposalFields(body);
@@ -1039,7 +1053,7 @@ function createGovProposalsRouter({
       collateralFeeSats: COLLATERAL_FEE_SATS.toString(),
       requiredConfirmations: REQUIRED_CONFIRMATIONS,
     });
-  });
+  }));
 
   // -----------------------------------------------------------------
   // Submissions
@@ -1155,7 +1169,7 @@ function createGovProposalsRouter({
   // have 150+ SYS. The FE distinguishes on the status code so its
   // error copy can be specific.
   // -----------------------------------------------------------------
-  router.post('/submissions/:id/collateral/psbt', async (req, res) => {
+  router.post('/submissions/:id/collateral/psbt', asyncHandler(async (req, res) => {
     if (typeof buildCollateralPsbt !== 'function') {
       return res
         .status(503)
@@ -1306,7 +1320,7 @@ function createGovProposalsRouter({
       collateralFeeSats: COLLATERAL_FEE_SATS.toString(),
       networkKey: (networkInfo && networkInfo.networkKey) || null,
     });
-  });
+  }));
 
   // POST /gov/proposals/submissions/:id/attach-collateral
   //
