@@ -203,6 +203,18 @@ function reconcileLimiter() {
   });
 }
 
+function proposalLimiter(bucket, max) {
+  return rateLimit({
+    windowMs: MINUTE,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => `${bucket}|${req.user?.id || ipBucket(req)}`,
+    message: { error: 'too_many_proposal_requests' },
+    handler: trippedHandler(bucket),
+  });
+}
+
 function disabled() {
   return (_req, _res, next) => next();
 }
@@ -235,6 +247,7 @@ module.exports = {
   verifyEmailLimiter,
   voteLimiter,
   reconcileLimiter,
+  proposalLimiter,
   sentryReadLimiter,
   sentryHeavyReadLimiter,
   sentryManagementLimiter,

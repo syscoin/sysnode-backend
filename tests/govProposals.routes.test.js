@@ -206,6 +206,17 @@ describe('drafts CRUD', () => {
     expect(res.body.error).toBe('csrf_missing');
   });
 
+  test('draft epochs accept clearing but reject non-scalar timestamps', async () => {
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const create = body => agent.post('/gov/proposals/drafts').set('X-CSRF-Token', csrf).send(body);
+    const bad = await create({ startEpoch: [2000000000] });
+    expect(bad.status).toBe(400);
+    expect(bad.body.issues[0].field).toBe('start_epoch');
+    const good = await create({ start_epoch: null, endEpoch: '2000000000' });
+    expect(good.status).toBe(201);
+    expect(good.body.draft).toMatchObject({ startEpoch: null, endEpoch: 2000000000 });
+  });
+
   test('create draft persists fields and returns 201', async () => {
     const { agent, csrf } = await loggedInAgent(ctx);
     const res = await agent
@@ -626,6 +637,106 @@ describe('POST /gov/proposals/prepare', () => {
 
   afterEach(() => {
     if (ctx) ctx.db.close();
+  });
+
+  test('invalid epoch shapes return field errors and a corrected proposal still prepares', async () => {
+    const check = jest.fn(async () => ({ result: { 'Object status': 'OK' } }));
+    ctx = buildApp({ gObjectCheck: check });
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const prepare = body => agent.post('/gov/proposals/prepare').set('X-CSRF-Token', csrf).send(body);
+    const valid = validProposalBody();
+    for (const [field, alias, value] of [
+      ['startEpoch', 'start_epoch', [valid.startEpoch]],
+      ['endEpoch', 'end_epoch', {}],
+      ['endEpoch', 'end_epoch', { toString: null }],
+      ['startEpoch', 'start_epoch', true],
+    ]) {
+      const body = { ...valid, [alias]: value };
+      delete body[field];
+      const res = await prepare(body);
+      expect(res.status).toBe(400);
+      expect(res.body.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ field: alias, code: 'epoch_missing' }),
+      ]));
+    }
+    expect(check).not.toHaveBeenCalled();
+    const corrected = await prepare({ ...valid, startEpoch: String(valid.startEpoch) });
+    expect(corrected.status).toBe(201);
+    expect(check).toHaveBeenCalledTimes(1);
+  });
+
+  test('title validation precedes preflight, including on direct and draft requests', async () => {
+    const check = jest.fn(async () => ({ result: { 'Object status': 'OK' } }));
+    ctx = buildApp({ gObjectCheck: check });
+    const { agent, csrf } = await loggedInAgent(ctx);
+    for (const path of ['prepare', 'drafts']) {
+      for (const title of ['é'.repeat(129), { value: 'display text' }]) {
+        const res = await agent.post('/gov/proposals/' + path).set('X-CSRF-Token', csrf)
+          .send(validProposalBody({ title }));
+        expect(res.status).toBe(400);
+        expect(res.body.issues[0].code).toBe('title_invalid');
+      }
+    }
+    expect(check).not.toHaveBeenCalled();
+    expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM proposal_submissions').get().n).toBe(0);
+  });
+
+  test('direct preparation quota preserves retries and does not consume a draft', async () => {
+    ctx = buildApp();
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const prepare = body => agent.post('/gov/proposals/prepare').set('X-CSRF-Token', csrf).send(body);
+    const original = validProposalBody();
+    const first = (await prepare(original)).body.submission;
+    for (let i = 1; i < 50; i++) {
+      ctx.submissions.create({ ...first, dataHex: i.toString(16).padStart(4, '0') });
+    }
+    const draft = ctx.drafts.create(first.userId, { title: 'untouched' });
+    const next = { ...original, draftId: draft.id, name: 'another' };
+    const full = await prepare(next);
+    expect(full.status).toBe(409);
+    expect(full.body.reason).toBe('submission_limit');
+    expect(ctx.drafts.getByIdForUser(draft.id, first.userId)).toMatchObject({ title: 'untouched' });
+    const retry = await prepare(original);
+    expect(retry.status).toBe(200);
+    expect(retry.body.submission.proposalHash).toBe(first.proposalHash);
+    ctx.db.prepare('UPDATE proposal_submissions SET end_epoch = 1 WHERE data_hex = ?').run('0001');
+    expect((await prepare(next)).status).toBe(201);
+    expect(ctx.submissions.countForUser(first.userId)).toBe(50);
+  });
+
+  test('preparation admission is per account and independent of the read budget', async () => {
+    ctx = buildApp();
+    const sender = await loggedInAgent(ctx, 'sender@example.com');
+    const other = await loggedInAgent(ctx, 'other@example.com');
+    const body = validProposalBody();
+    const prepare = ({ agent, csrf }) =>
+      agent.post('/gov/proposals/prepare').set('X-CSRF-Token', csrf).send(body);
+    expect((await prepare(sender)).status).toBe(201);
+    for (let i = 1; i < 12; i++) expect((await prepare(sender)).status).toBe(200);
+    expect((await prepare(sender)).status).toBe(429);
+    expect((await prepare(other)).status).toBe(201);
+    const list = '/gov/proposals/submissions';
+    const read = await sender.agent.get(list);
+    expect(read.status).toBe(200);
+    expect(read.headers['ratelimit-limit']).toBe('60');
+    const detail = await sender.agent.get(list + '/' + read.body.submissions[0].id);
+    expect(detail.headers['ratelimit-remaining']).toBe('58');
+  });
+
+  test('unexpected preparation errors reach Express before any RPC or write', async () => {
+    ctx = buildApp();
+    ctx.app.use((_err, _req, res, _next) => res.status(500).json({ error: 'internal' }));
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const spy = jest.spyOn(require('../lib/proposalValidate'), 'canonicalize')
+      .mockImplementationOnce(() => { throw new Error('test failure'); });
+    try {
+      const result = await agent.post('/gov/proposals/prepare')
+        .set('X-CSRF-Token', csrf).send(validProposalBody());
+      expect(result.status).toBe(500);
+      expect(result.body).toEqual({ error: 'internal' });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test('happy path: creates submission, returns hash/canonical/fee', async () => {
@@ -1405,6 +1516,47 @@ describe('submissions lifecycle', () => {
 
   const FAKE_TXID =
     '9'.repeat(8) + 'a'.repeat(8) + 'b'.repeat(8) + 'c'.repeat(8) + 'd'.repeat(32);
+
+  test('pages prioritize open work, break ties, and leave oversized legacy text in detail only', async () => {
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const first = (await prepareOne(agent, csrf)).submission;
+    const second = (await prepareOne(agent, csrf, { name: 'second' })).submission;
+    const third = (await prepareOne(agent, csrf, { name: 'third' })).submission;
+    ctx.submissions.attachCollateral(third.id, third.userId, FAKE_TXID);
+    ctx.submissions.markSubmitted(third.id, { governanceHash: 'a'.repeat(64) });
+    ctx.db.prepare('UPDATE proposal_submissions SET updated_at = 1000, title = ?').run('x'.repeat(512));
+    const list = '/gov/proposals/submissions';
+    const page = await agent.get(list).query({ limit: 1 });
+    expect(page.body.total).toBe(3);
+    expect(page.body.submissions).toHaveLength(1);
+    expect(page.body.submissions[0]).toMatchObject({ id: second.id, title: second.name });
+    const rest = await agent.get(list).query({ limit: 2, cursor: page.body.nextCursor });
+    expect(rest.body.submissions.map(s => s.id)).toEqual([first.id, third.id]);
+    expect(rest.body.nextCursor).toBeNull();
+    expect((await agent.get(list + '/' + second.id)).body.submission.title).toHaveLength(512);
+    for (const q of [{ limit: 0 }, { limit: 51 }, { cursor: '1.0.-1' }, { cursor: 'abc' }]) {
+      expect((await agent.get(list).query(q)).status).toBe(400);
+    }
+  });
+
+  test('the byte cap returns a resumable page even for heavily escaped diagnostics', async () => {
+    const { agent, csrf } = await loggedInAgent(ctx);
+    const first = (await prepareOne(agent, csrf)).submission;
+    for (let i = 1; i < 50; i++) {
+      ctx.submissions.create({ ...first, dataHex: i.toString(16).padStart(4, '0') });
+    }
+    ctx.db.prepare("UPDATE proposal_submissions SET status = 'failed', fail_detail = ?").run('\x01'.repeat(1024));
+    const list = '/gov/proposals/submissions';
+    const page = await agent.get(list);
+    expect(page.status).toBe(200);
+    expect(Buffer.byteLength(page.text)).toBeLessThanOrEqual(256 * 1024);
+    expect(page.body.submissions.length).toBeLessThan(50);
+    expect(page.body.nextCursor).toBeTruthy();
+    const rest = await agent.get(list).query({ cursor: page.body.nextCursor });
+    const combined = [...page.body.submissions, ...rest.body.submissions];
+    expect(new Set(combined.map(s => s.id)).size).toBe(50);
+    expect(rest.body.nextCursor).toBeNull();
+  });
 
   test('attach-collateral flips prepared → awaiting_collateral', async () => {
     const { agent, csrf } = await loggedInAgent(ctx);
