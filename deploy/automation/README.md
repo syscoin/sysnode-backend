@@ -1,5 +1,21 @@
 # Automatic deployment on the existing host
 
+## Rollout of migrations 003 and 004
+
+Leave the repository Actions variable `SYSNODE_SCHEMA_004_READY` unset in both
+repositories until the manual backend rollout is complete. CI still runs.
+The deployment jobs remain off even on default-branch pushes.
+
+Follow the [database policy](#database-policy-and-rollback) and the
+[Guardian migration instructions](../../docs/guardian-watch.md). Verify both
+`003_guardian_watch.sql` and `004_proposal_limits.sql` in `schema_migrations`,
+check SQLite integrity and confirm the updated API serves proposal pages.
+After the backend is healthy, set `SYSNODE_SCHEMA_004_READY` to `true` in the
+backend repository, then in the dashboard repository. This permits future
+deployments. Setting the variable does not deploy a revision by itself.
+
+## Deployment triggers
+
 The `Deploy production` CI job runs only after every existing backend CI job
 succeeds, on a push to `syscoin/sysnode-backend`'s exact `main` branch. The frontend
 has the equivalent job for `syscoin/sysnode-info`'s `master`. Pull requests, forks,

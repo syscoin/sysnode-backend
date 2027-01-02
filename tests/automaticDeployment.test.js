@@ -105,6 +105,16 @@ test('client never admits PRs, forks, wrong refs or SSH argument injection', () 
   expect(inputs('backend', env).command).toBe(`deploy ${sha} 123 2`);
   for (const mutation of [{ GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_REPOSITORY: 'fork/repo' }, { GITHUB_REF: 'refs/heads/master' }, { SYSNODE_DEPLOY_HOST: '-oProxyCommand=bad' }, { SYSNODE_DEPLOY_USER: 'ubuntu;bad' }, { GITHUB_RUN_ATTEMPT: '1;bad' }]) expect(() => inputs('backend', { ...env, ...mutation })).toThrow();
 });
+test('only the production job waits for the manual schema rollout', () => {
+  const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/ci.yml'), 'utf8');
+  const [checks, deploy] = workflow.split('\n  deploy:\n');
+  expect(checks).not.toContain('SYSNODE_SCHEMA_004_READY');
+  expect(deploy).toContain('needs: [test, audit, lint-sql, recovery-anvil]');
+  expect(deploy.split('\n').find(line => line.startsWith('    if: '))).toBe(
+    "    if: github.event_name == 'push' && github.repository == 'syscoin/sysnode-backend' && github.ref == 'refs/heads/main' && vars.SYSNODE_SCHEMA_004_READY == 'true'"
+  );
+});
+
 test('the workflow treats the origin host as a masked secret', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/ci.yml'), 'utf8');
   expect(workflow).toContain('SYSNODE_DEPLOY_HOST: ${{ secrets.SYSNODE_DEPLOY_HOST }}');
