@@ -42,6 +42,27 @@ Optional, used only for the Pali PSBT collateral path:
 
 - A Blockbook instance for the same network as the RPC node (`https://blockbook.syscoin.org/` for mainnet, `https://blockbook-dev.syscoin.org/` for testnet)
 
+## Governance proposal capacity
+
+Draft and submission titles accept up to 256 UTF-8 bytes. Each account can
+prepare 12 times per minute and read submission lists or details 60 times per
+minute. Excess requests receive HTTP 429.
+
+Unsubmitted proposals share limits of 50 rows or 64 KiB per user and 2,048 rows
+or 2 MiB per database. Bytes cover the title, name, URL, payment address and
+canonical hex. Attaching collateral does not free a slot. Core acceptance or
+explicit deletion of an eligible row releases it. At capacity a new preparation
+returns HTTP 409 with `reason: submission_limit`. Existing submissions can
+still be completed. Preparation reclaims up to 50 expired rows with no recorded
+collateral once their proposal window closes. A still-valid proposal keeps its
+original hash in case the user has already paid.
+
+`GET /gov/proposals/submissions` returns up to 50 items and 256 KiB, with
+open submissions first and newest updates first within each group. Pass
+`limit` (1–50) and the previous page's `nextCursor` as `cursor` to continue.
+`total` counts the user's full history. Details by ID preserve long historical
+titles and diagnostics omitted from the summaries.
+
 ## Local development
 
 ```bash
