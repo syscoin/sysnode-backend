@@ -203,6 +203,18 @@ function reconcileLimiter() {
   });
 }
 
+function proposalLimiter(bucket, max) {
+  return rateLimit({
+    windowMs: MINUTE,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => `${bucket}|${req.user?.id || ipBucket(req)}`,
+    message: { error: 'too_many_proposal_requests' },
+    handler: trippedHandler(bucket),
+  });
+}
+
 function disabled() {
   return (_req, _res, next) => next();
 }
@@ -213,12 +225,11 @@ function sentryReadLimiter() {
     message: { error: 'too_many_sentry_requests' }, handler: trippedHandler('sentry-read') });
 }
 
-function sentryVotingContextLimiter() {
-  // A governance approval can inspect up to 20 registered nodes. Bound the
-  // heavier read separately without consuming transaction-management quota.
+function sentryHeavyReadLimiter() {
+  // Governance batches and large historical collateral reads share a tighter public quota.
   return rateLimit({ windowMs: MINUTE, max: 12, standardHeaders: true, legacyHeaders: false,
-    keyGenerator: (req) => `sentry-voting-context|${ipBucket(req)}`,
-    message: { error: 'too_many_sentry_requests' }, handler: trippedHandler('sentry-voting-context') });
+    keyGenerator: (req) => `sentry-heavy-read|${ipBucket(req)}`,
+    message: { error: 'too_many_sentry_requests' }, handler: trippedHandler('sentry-heavy-read') });
 }
 
 function sentryManagementLimiter() {
@@ -236,8 +247,9 @@ module.exports = {
   verifyEmailLimiter,
   voteLimiter,
   reconcileLimiter,
+  proposalLimiter,
   sentryReadLimiter,
-  sentryVotingContextLimiter,
+  sentryHeavyReadLimiter,
   sentryManagementLimiter,
   disabled,
   // Exported for direct unit testing.

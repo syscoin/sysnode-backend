@@ -70,6 +70,8 @@
 const express = require('express');
 
 const proposalValidate = require('../lib/proposalValidate');
+const { MAX_TITLE_BYTES, PAGE_SIZE } = require('../lib/proposalSubmissions');
+const { proposalLimiter, disabled } = require('../middleware/rateLimit');
 const { computeProposalHash } = require('../lib/proposalHash');
 const { RATE_LIMIT_CORE_ERROR } = require('../lib/proposalDispatcher');
 
@@ -87,11 +89,31 @@ const REQUIRED_CONFIRMATIONS = 6;
 
 const DEFAULT_MAX_DRAFTS_PER_USER = 50;
 const DEFAULT_MAX_PAYMENT_COUNT = 60;
+const PAGE_BYTES = 256 * 1024;
+
+function titleIssue(title) {
+  if (title == null || (typeof title === 'string' && Buffer.byteLength(title) <= MAX_TITLE_BYTES)) {
+    return null;
+  }
+  return {
+    error: 'validation_failed',
+    issues: [{
+      field: 'title', code: 'title_invalid',
+      message: `Title must be text of at most ${MAX_TITLE_BYTES} UTF-8 bytes.`,
+    }],
+  };
+}
 
 // ---------------------------------------------------------------------
 // Small helpers kept local — they aren't reusable across other routes
 // and hoisting them out would just add indirection.
 // ---------------------------------------------------------------------
+
+// Express 4 forwards synchronous exceptions but does not observe rejected
+// promises. Include preparation and serialization in the same error boundary.
+function asyncHandler(handler) {
+  return (req, res, next) => handler(req, res).catch(next);
+}
 
 // Accept a body shape with either camelCase (what the wizard sends)
 // or snake_case (what the canonicalizer expects). Normalize to the
@@ -200,7 +222,9 @@ function parsePaymentAmountSatsInput(sats) {
 function normalizeDraftPatch(body, maxPaymentCount) {
   const f = readProposalFields(body);
   const patch = {};
-  if (f.title !== undefined) patch.title = String(f.title ?? '');
+  const issue = titleIssue(f.title);
+  if (issue) throw Object.assign(new Error('invalid title'), { status: 400, body: issue });
+  if (f.title !== undefined) patch.title = f.title ?? '';
   if (f.description !== undefined) patch.description = String(f.description ?? '');
   if (f.name !== undefined) patch.name = String(f.name ?? '');
   if (f.url !== undefined) patch.url = String(f.url ?? '');
@@ -316,11 +340,19 @@ function normalizeDraftPatch(body, maxPaymentCount) {
     patch.payment_count = n;
   }
 
-  if (f.startEpoch !== undefined) {
-    patch.start_epoch = f.startEpoch === null ? null : Math.trunc(Number(f.startEpoch));
-  }
-  if (f.endEpoch !== undefined) {
-    patch.end_epoch = f.endEpoch === null ? null : Math.trunc(Number(f.endEpoch));
+  for (const [field, value] of [['start_epoch', f.startEpoch], ['end_epoch', f.endEpoch]]) {
+    if (value === undefined) continue;
+    const epoch = proposalValidate.normalizeEpoch(value);
+    if (value !== null && epoch === null) {
+      const err = new Error('invalid epoch');
+      err.status = 400;
+      err.body = {
+        error: 'validation_failed',
+        issues: [{ field, code: 'epoch_missing', message: 'A valid time is required.' }],
+      };
+      throw err;
+    }
+    patch[field] = epoch;
   }
   return patch;
 }
@@ -404,6 +436,7 @@ function createGovProposalsRouter({
   csrfMw,
   rpc = {},
   runAtomic,
+  disableRateLimit = false,
   now = () => Date.now(),
   maxDraftsPerUser = DEFAULT_MAX_DRAFTS_PER_USER,
   maxPaymentCount = DEFAULT_MAX_PAYMENT_COUNT,
@@ -460,6 +493,8 @@ function createGovProposalsRouter({
   // Everything below requires auth + CSRF. We apply both at the router
   // level for brevity — matches the pattern used by /vault.
   router.use(sessionMw.requireAuth, csrfMw.require);
+  const prepareLimit = disableRateLimit ? disabled() : proposalLimiter('proposal-prepare', 12);
+  const readLimit = disableRateLimit ? disabled() : proposalLimiter('proposal-read', 60);
 
   // -----------------------------------------------------------------
   // Drafts
@@ -569,10 +604,12 @@ function createGovProposalsRouter({
   // call /prepare on refresh; we don't want to strand half-complete
   // rows every time.
   // -----------------------------------------------------------------
-  router.post('/prepare', async (req, res) => {
+  router.post('/prepare', prepareLimit, asyncHandler(async (req, res) => {
     const userId = req.user.id;
     const body = req.body || {};
     const f = readProposalFields(body);
+    const issue = titleIssue(f.title);
+    if (issue) return res.status(400).json(issue);
 
     // Merge canonical inputs. We take paymentAmount either as sats
     // (preferred) or as SYS-decimal string (wizard convenience).
@@ -680,6 +717,7 @@ function createGovProposalsRouter({
     // unexpected DB / RPC / compute failures.
     let existingByPayload;
     try {
+      submissions.expirePrepared();
       existingByPayload = submissions.findPreparedByDataHexForUser(
         userId,
         canon.dataHex
@@ -942,7 +980,7 @@ function createGovProposalsRouter({
           timeUnix,
           dataHex: canon.dataHex,
           proposalHash,
-          title: f.title ? String(f.title) : canon.payload.name,
+          title: f.title || canon.payload.name,
           name: canon.payload.name,
           url: canon.payload.url,
           paymentAddress: canon.payload.payment_address,
@@ -957,6 +995,9 @@ function createGovProposalsRouter({
         return row;
       });
     } catch (err) {
+      if (err.code === 'submission_limit') {
+        return res.status(409).json({ error: 'conflict', reason: err.code });
+      }
       // Codex PR8 round 3 P2: two concurrent /prepare requests with
       // the same canonical payload would both miss the pre-read
       // above (`findPreparedByDataHexForUser`) and both attempt to
@@ -1039,24 +1080,52 @@ function createGovProposalsRouter({
       collateralFeeSats: COLLATERAL_FEE_SATS.toString(),
       requiredConfirmations: REQUIRED_CONFIRMATIONS,
     });
-  });
+  }));
 
   // -----------------------------------------------------------------
   // Submissions
   // -----------------------------------------------------------------
 
   // GET /gov/proposals/submissions
-  router.get('/submissions', (req, res) => {
+  router.get('/submissions', readLimit, (req, res) => {
     const userId = req.user.id;
-    const list = submissions.listForUser(userId);
-    return res.json({
-      submissions: list.map(jsonSubmission),
-      total: list.length,
-    });
+    const { cursor, limit: raw } = req.query;
+    const limit = raw === undefined ? PAGE_SIZE : typeof raw === 'string' && parseIntId(raw);
+    if (!limit || limit > PAGE_SIZE) {
+      return res.status(400).json({ error: 'bad_request' });
+    }
+    let before;
+    if (cursor !== undefined) {
+      if (typeof cursor !== 'string' || !/^[01]\.[0-9]{1,16}\.[1-9][0-9]{0,15}$/.test(cursor)) {
+        return res.status(400).json({ error: 'bad_request' });
+      }
+      before = cursor.split('.').map(Number);
+      if (!before.every(Number.isSafeInteger)) return res.status(400).json({ error: 'bad_request' });
+    }
+    const list = submissions.listForUser(userId, { before, limit: limit + 1 });
+    // Reserve room for the JSON envelope and cursor. Measure encoded bytes
+    // because escaped characters can take more space than the stored text.
+    let remaining = PAGE_BYTES - 128;
+    const page = [];
+    for (const row of list) {
+      if (page.length === limit) break;
+      const value = jsonSubmission(row);
+      remaining -= Buffer.byteLength(JSON.stringify(value)) + 1;
+      if (remaining < 0) break;
+      page.push(value);
+    }
+    let nextCursor = null;
+    if (page.length < list.length) {
+      const last = page.at(-1);
+      if (!last) return res.status(500).json({ error: 'internal' });
+      const open = Number(last.status === 'prepared' || last.status === 'awaiting_collateral');
+      nextCursor = `${open}.${last.updatedAt}.${last.id}`;
+    }
+    return res.json({ submissions: page, total: submissions.countForUser(userId), nextCursor });
   });
 
   // GET /gov/proposals/submissions/:id
-  router.get('/submissions/:id', (req, res) => {
+  router.get('/submissions/:id', readLimit, (req, res) => {
     const userId = req.user.id;
     const id = parseIntId(req.params.id);
     if (!id) return res.status(404).json({ error: 'not_found' });
@@ -1155,7 +1224,7 @@ function createGovProposalsRouter({
   // have 150+ SYS. The FE distinguishes on the status code so its
   // error copy can be specific.
   // -----------------------------------------------------------------
-  router.post('/submissions/:id/collateral/psbt', async (req, res) => {
+  router.post('/submissions/:id/collateral/psbt', asyncHandler(async (req, res) => {
     if (typeof buildCollateralPsbt !== 'function') {
       return res
         .status(503)
@@ -1306,7 +1375,7 @@ function createGovProposalsRouter({
       collateralFeeSats: COLLATERAL_FEE_SATS.toString(),
       networkKey: (networkInfo && networkInfo.networkKey) || null,
     });
-  });
+  }));
 
   // POST /gov/proposals/submissions/:id/attach-collateral
   //
@@ -1548,7 +1617,7 @@ function createGovProposalsRouter({
         // as a BigInt from the submissions mapRow, which the drafts
         // repo accepts via its toBigIntSats helper.
         const draftRow = drafts.create(userId, {
-          title: sub.title || '',
+          title: titleIssue(sub.title) ? sub.name : sub.title,
           name: sub.name || '',
           url: sub.url || '',
           description: '',

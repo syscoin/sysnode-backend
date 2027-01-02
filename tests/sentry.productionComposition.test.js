@@ -1,3 +1,4 @@
+const { parseNonSentryJson, AUTHORIZATION_JSON_BYTES, signedPsbtLimit } = require('../lib/sentryBodyLimits');
 const express = require('express');
 const cookieParser = require('cookie-parser');
 const cors = require('cors');
@@ -20,7 +21,7 @@ function mount(disableRateLimit = true) {
   app = express();
   // Match server.js before its shared mount. Deliberately do not add a
   // global session parser like the old standalone test entrypoint did.
-  app.use(express.json({ limit: '256kb' }));
+  app.use(parseNonSentryJson);
   app.use(cookieParser());
   const authCors = cors({ origin: ORIGIN, credentials: true });
   const legacyCors = cors({ origin: '*', optionsSuccessStatus: 200 });
@@ -35,7 +36,10 @@ function mount(disableRateLimit = true) {
       votingContext: async (network, proposalHash, hashes) => ({ chain: { genesisHash: HASH, era: 'legacy-v3' },
         now: 1800000000, proposalHash, proposal: { name: 'verified-proposal' }, nodes: hashes.map((proTxHash) => ({ proTxHash })) }),
       capabilities: async () => ({ version: 1 }),
-      prepare: async () => ({ request: { operation: 'updateService' } }),
+      prepare: async () => ({ request: { operation: 'updateService' }, fundingPsbt: 'x'.repeat(2048) }),
+      authorize: async (_row, auth) => ({ received: auth.transactionHex.length }),
+      validateSigned: async (_row, signedPsbt) => ({ transactionHex: '00', txid: HASH, fields: { received: signedPsbt.length } }),
+      broadcast: async () => HASH,
     },
   });
   app.get('/govlist', (req, res) => res.json({ attachedUser: !!req.user }));
@@ -100,6 +104,24 @@ test.each(['/api/sentry/v1', '/sentry/v1'])('production composition retains orig
   await request(app).get(path).set('Cookie', `sid=${services.sessions.issue(unverified.id).token}`).expect(403);
   await request(app).post(path).set('Cookie', cookie).set('Origin', ORIGIN).set('X-CSRF-Token', 'test-csrf')
     .send({ ...body, label: 'x'.repeat(256 * 1024) }).expect(413);
+});
+
+test.each(['/api/sentry/v1', '/sentry/v1'])('large authorized bodies reach the operation through %s', async (prefix) => {
+  const post = (path) => request(app).post(prefix + path).set('Cookie', cookie)
+    .set('Origin', ORIGIN).set('X-CSRF-Token', 'test-csrf');
+  const prepared = await post('/operations').send({ network: 'testnet', proTxHash: HASH,
+    changes: { nevmAddress: `0x${'12'.repeat(20)}` } }).expect(200);
+  const path = `/operations/${prepared.body.id}`;
+  const authorization = (size) => ({ authorization: { transactionHex: '0'.repeat(size) } });
+  const read = await post(path + '/authorize').send(authorization(800_000)).expect(200);
+  expect(read.body.received).toBe(800_000);
+  await post(path + '/authorize').send(authorization(AUTHORIZATION_JSON_BYTES)).expect(413);
+  const limit = signedPsbtLimit({ fundingPsbt: 'x'.repeat(2048) });
+  await post(path + '/submit').send({ signedPsbt: 'x'.repeat(limit + 1024) }).expect(413);
+  await request(app).post(prefix + path + '/submit').send({ signedPsbt: 'x'.repeat(limit + 1024) }).expect(401);
+  await post('/operations/unknown/submit').send({ signedPsbt: 'x'.repeat(limit + 1024) }).expect(404);
+  const sent = await post(path + '/submit').send({ signedPsbt: 'x'.repeat(limit) }).expect(200);
+  expect(sent.body.status).toBe('submitted');
 });
 
 test.each(['/api/sentry/v1', '/sentry/v1'])('public context stays readable through %s and siblings do not parse sessions', async (prefix) => {

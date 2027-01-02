@@ -20,3 +20,20 @@ test('public context is read-only; writes need authenticated origin and CSRF', a
   await request(app).post('/api/sentry/v1/operations').set('x-test-user', '1').set('Origin', 'https://sysnode.info').set('Cookie', 'csrf=abc').set('X-CSRF-Token', 'abc').send({}).expect(200);
   expect(management.prepare).toHaveBeenCalledTimes(1);
 });
+test.each(['P2MR_PAYOUT_INACTIVE', 'P2MR_FUNDING_INACTIVE'])('a premature signing operation returns an activation conflict for %s', async (code) => {
+  const { app, management } = fixture();
+  management.prepare.mockRejectedValue(Object.assign(new Error('PQ preparation has not started'), { code }));
+  await request(app).post('/api/sentry/v1/operations').set('x-test-user', '1').set('Origin', 'https://sysnode.info')
+    .set('Cookie', 'csrf=abc').set('X-CSRF-Token', 'abc').send({}).expect(409, { error: code.toLowerCase() });
+});
+test('public collateral lookup is scoped to a registered Sentry identity', async () => {
+  const { createSentryManagement } = require('../lib/sentryManagement');
+  const adapter = { collateralTransaction: jest.fn(async () => ({ hex: 'aa' })) };
+  const app = express();
+  app.use(createSentryRouter({ management: createSentryManagement({ adapter }), sessionMw: { requireAuth: (_req, res) => res.sendStatus(401) } }));
+  const proTxHash = '12'.repeat(32);
+  await request(app).get('/collateral-transaction').query({ network: 'testnet', proTxHash, txid: proTxHash }).expect(422);
+  await request(app).get('/collateral-transaction').query({ network: 'testnet', proTxHash: '0'.repeat(64) }).expect(422);
+  await request(app).get('/collateral-transaction').query({ network: 'testnet', proTxHash }).expect(200, { hex: 'aa' });
+  expect(adapter.collateralTransaction.mock.calls).toEqual([['testnet', proTxHash]]);
+});

@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['26.13.1']
+        node: ['26.15.1']
 
     env:
       CI: 'true'
@@ -80,7 +80,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node 26.13.1
+      - name: Set up Node 26.15.1
         uses: actions/setup-node@v4
         with:
           node-version-file: '.nvmrc'
@@ -115,7 +115,8 @@ jobs:
   deploy:
     name: Deploy production
     needs: [test, audit, lint-sql, recovery-anvil]
-    if: github.event_name == 'push' && github.repository == 'syscoin/sysnode-backend' && github.ref == 'refs/heads/main'
+    # Keep CI running during the manual Sysnode database rollout.
+    if: github.event_name == 'push' && github.repository == 'syscoin/sysnode-backend' && github.ref == 'refs/heads/main' && vars.SYSNODE_SCHEMA_004_READY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: production
